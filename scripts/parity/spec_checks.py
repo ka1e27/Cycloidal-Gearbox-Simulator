@@ -27,8 +27,10 @@ def standoff_ring_unit(Zw, Zp, Rw, L, gap, discs, nth=240, per_theta=False):
     (tip slope 0) and pins free to rotate in the ring. Vectorized over theta; written from the derivation in
     scripts/parity/standoff/README.md (closed form validated against an exact-constraint FEM there), not from the
     TypeScript engine.
-      pin forces: reference sine law, F_j = 1000 |tq_j| / sum(tq^2) over the loaded pins (tq_j < 0), along u
-      disc k at a_k = gap + k (L + gap) + L/2, the second disc 180 deg out of phase (force -P_j on the same pins)
+      pin forces: reference sine law per disc, for its eccentric direction u_k = sg_k u (sg = +1 first disc, -1 second,
+      180 deg out of phase): F_kj = 1000 |tq_j| / sum(tq^2) over the pins disc k loads (sg_k tq_j < 0), along u_k,
+      so the second disc pushes the complementary pins along -u and both discs give the output the same torque
+      disc k at a_k = gap + k (L + gap) + L/2
       ring: no net force, no net moment about the axis -> tip force Ft_j = -sum_k c_k (P_kj - mean P_k - m_k z x r_j)
       clamped: c = a^2 (3H - 2a) / H^3, tip couple C_j = -sum_k P_kj a_k^2 / (2H) - Ft_j H / 2
       pinned:  c = a^2 (3H - a) / (2 H^3), C_j = 0
@@ -39,20 +41,21 @@ def standoff_ring_unit(Zw, Zp, Rw, L, gap, discs, nth=240, per_theta=False):
     chi = 2 * np.pi * np.arange(Zw)[None, :] / Zw - th[:, None] / Zc          # (T, Zw)
     rx, ry = Rw * np.cos(chi), Rw * np.sin(chi)
     tq = Rw * (np.cos(chi) * (-uy[:, None]) - np.sin(chi) * (-ux[:, None]))
-    lo = tq < 0
-    s2 = np.sum(np.where(lo, tq * tq, 0.0), axis=1)
-    s2safe = np.where(s2 > 0, s2, 1.0)
-    F = np.where(lo & (s2[:, None] > 0), 1e3 * np.abs(tq) / s2safe[:, None], 0.0)
-    Px, Py = F * ux[:, None], F * uy[:, None]
     H = discs * L + (discs + 1) * gap
-    stations = [(gap + k * (L + gap) + L / 2, 1.0 if k == 0 else -1.0) for k in range(discs)]
+    stations = []
+    for k in range(discs):
+        sg = 1.0 if k == 0 else -1.0          # eccentric along sg * u: its tq is sg * tq
+        lo = sg * tq < 0
+        s2 = np.sum(np.where(lo, tq * tq, 0.0), axis=1)
+        s2safe = np.where(s2 > 0, s2, 1.0)
+        F = np.where(lo & (s2[:, None] > 0), 1e3 * np.abs(tq) / s2safe[:, None], 0.0)
+        stations.append((gap + k * (L + gap) + L / 2, sg * F * ux[:, None], sg * F * uy[:, None]))
     R2 = np.mean(rx * rx + ry * ry, axis=1, keepdims=True)
     out = {}
     for tip in ("clamped", "pinned"):
-        Ftx = np.zeros_like(Px); Fty = np.zeros_like(Px)
-        Cx = np.zeros_like(Px); Cy = np.zeros_like(Px)
-        for a, sg in stations:
-            qx, qy = sg * Px, sg * Py
+        Ftx = np.zeros_like(rx); Fty = np.zeros_like(rx)
+        Cx = np.zeros_like(rx); Cy = np.zeros_like(rx)
+        for a, qx, qy in stations:
             c = a * a * (3 * H - 2 * a) / H ** 3 if tip == "clamped" else a * a * (3 * H - a) / (2 * H ** 3)
             mz = np.sum(rx * qy - ry * qx, axis=1, keepdims=True) / (Zw * R2)
             Ftx += -c * (qx - qx.mean(axis=1, keepdims=True) + mz * ry)
@@ -64,13 +67,13 @@ def standoff_ring_unit(Zw, Zp, Rw, L, gap, discs, nth=240, per_theta=False):
             Cx += -Ftx * H / 2
             Cy += -Fty * H / 2
         best = np.zeros(nth)
-        for x in [0.0, H] + [a for a, _ in stations]:
+        for x in [0.0, H] + [a for a, _, _ in stations]:
             Mx = Ftx * (H - x) + Cx
             My = Fty * (H - x) + Cy
-            for a, sg in stations:
+            for a, qx, qy in stations:
                 if a > x:
-                    Mx = Mx + sg * Px * (a - x)
-                    My = My + sg * Py * (a - x)
+                    Mx = Mx + qx * (a - x)
+                    My = My + qy * (a - x)
             best = np.maximum(best, np.max(np.hypot(Mx, My), axis=1))
         out[tip] = best
     if per_theta:

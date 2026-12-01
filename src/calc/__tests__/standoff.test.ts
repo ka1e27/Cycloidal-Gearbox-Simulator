@@ -159,11 +159,14 @@ describe('outer standoff: tolerances', () => {
     };
     const p = run(true), c = run(false);
     expect(p.p95).toBeLessThan(c.p95);
-    // lead's model: about 25.7' (pockets) and 38.9' (clearance holes); this engine gives 25.7' and 39.2'
-    expect(p.p95).toBeGreaterThan(23);
-    expect(p.p95).toBeLessThan(28.5);
-    expect(c.p95).toBeGreaterThan(35);
-    expect(c.p95).toBeLessThan(43);
+    // lead's model, with random builds seen over one pin pitch only: about 25.7' (pockets) and 38.9' (clearance holes).
+    // Random builds now see every alignment of their pin errors over a whole turn: the 1 % fit opens the clearance a
+    // little (binding really stays at 1 % per turn) and each build's backlash is its worst over the turn, so this engine
+    // gives about 30.7' and 49.5'.
+    expect(p.p95).toBeGreaterThan(28);
+    expect(p.p95).toBeLessThan(33.5);
+    expect(c.p95).toBeGreaterThan(45);
+    expect(c.p95).toBeLessThan(54);
     expect(p.bend).toBeGreaterThan(23);
     expect(p.bend).toBeLessThan(25);
   });
@@ -198,8 +201,11 @@ describe('outer standoff: advisor', () => {
 });
 
 describe('outer standoff: fixes', () => {
+  // solid 4140 inner pins: with the two discs loading complementary inner pins, the default M3 inner standoffs would
+  // govern this slender stack (1.32); these keep the outer standoff bending in charge, as the test intends
   const slender = (pocketLocated = true) => delrin(standoff({
     ...PRESETS.J2, L: 12.7, Treq: PRESETS.J2.Treq * 1.5, Tdes: PRESETS.J2.Tdes * 1.5,
+    innerPin: { ...PRESETS.J2.innerPin, construction: 'solid', material: materialProps('steel-4140') },
   }, 'so-m2.5', 'stainless', pocketLocated));
 
   it('bending governs: the next larger standoff and a stronger material', () => {

@@ -38,6 +38,10 @@ export interface JointStatus {
   word: string;
   /** Sentence for the tooltip and the aria label */
   text: string;
+  /** Max utilization of the gearbox, when its verdict is the status shown */
+  util?: number;
+  /** The word comes from the motor check (worse than the gearbox verdict) */
+  fromMotor?: boolean;
 }
 
 const pct = (x: number) => (Number.isFinite(x) ? x.toFixed(2) : '—');
@@ -63,7 +67,7 @@ export function jointStatus(s: Session, arm: ArmResult, joint: ArmJoint, index: 
   if (joint.motor) {
     const info = analyzeJointMotor(joint, { Treq: eff.Treq, Tdes: eff.Tdes }, eff.Zp);
     const chip = motorChip(info);
-    if (RANK[chip.kind] > RANK[out.kind]) out = { kind: chip.kind, word: chip.word, text: `${out.text}; motor ${chip.word.toLowerCase()}` };
+    if (RANK[chip.kind] > RANK[out.kind]) out = { kind: chip.kind, word: chip.word, text: `${out.text}; motor ${chip.word.toLowerCase()}`, fromMotor: true };
     else if (chip.kind === 'fail' || chip.kind === 'marginal') out = { ...out, text: `${out.text}; motor ${chip.word.toLowerCase()}` };
   }
   return out;
@@ -74,5 +78,5 @@ export function gearboxStatus(verdict: string, maxUtil: number, governing: strin
   if (verdict === 'invalid') return { kind: 'fail', word: 'INVALID', text: 'inputs cannot be computed' };
   const kind: StatusKind = verdict === 'pass' ? 'ok' : verdict === 'marginal' ? 'marginal' : 'fail';
   const word = kind === 'ok' ? 'PASS' : kind === 'marginal' ? 'MARGINAL' : 'FAIL';
-  return { kind, word, text: `${word} ${pct(maxUtil)}${governing ? ` (${governing})` : ''}` };
+  return { kind, word, text: `${word} ${pct(maxUtil)}${governing ? ` (${governing})` : ''}`, util: Number.isFinite(maxUtil) ? maxUtil : undefined };
 }

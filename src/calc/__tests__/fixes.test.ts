@@ -218,6 +218,24 @@ describe('fix engine', () => {
     expect(suggestFixes(inp).needed).toBe(false);
   });
 
+  it('the motor ratio fix stays inside the advisor Zp range (12..26), like the recommendation', () => {
+    // a motor that needs 24.5:1: the recommendation is Zp 26 (25:1, motor at 0.98); more margin would need Zp 30
+    const inp = presetInputs('J3');
+    const motor: MotorSpec = { Tpeak_Nm: inp.Tdes / (0.85 * 24.5), efficiency: 0.85 };
+    expect(recommendRatio(inp, motor).Zp).toBe(26);
+    expect(motorUtilization(inp, motor, 26)!).toBeGreaterThan(0.85);
+    expect(motorUtilization(inp, motor, 30)!).toBeLessThanOrEqual(0.85);
+    const f = suggestFixes(inp, { motor }).fixes.find((x) => x.field === 'Zp');
+    expect(f).toBeDefined();
+    expect(f!.toValue).toBe(26);
+    expect(f!.short).toMatch(/recommended ratio 25:1/);
+    expect(f!.passesTarget).toBe(false);
+    // a motor that needs more than 25:1 gets no ratio fix (the recommendation is infeasible by range)
+    const weak: MotorSpec = { Tpeak_Nm: inp.Tdes / (0.85 * 27), efficiency: 0.85 };
+    expect(recommendRatio(inp, weak).Zp).toBeNull();
+    expect(suggestFixes(inp, { motor: weak }).fixes.some((x) => x.field === 'Zp')).toBe(false);
+  });
+
   it('runs in the worker (and the main-thread fallback) with the same result; cancel resolves at once', async () => {
     const inp = CASES.j3D60;
     const posted: WorkerResponse[] = [];

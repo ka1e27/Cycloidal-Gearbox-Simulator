@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
-  ADVISOR_ZP_RANGE, DEFAULT_MOTOR_EFFICIENCY, RECOMMEND_ZP_RANGE, analyzeJointMotor, checkMotor, computeArm, defaultArmInputs,
-  hasMotorTorque, motorZpSet, normalizeArmInputs, normalizeMotor, ratioLabel, recommendRatio, summarizeAllJoints, validateMotor,
-  type MotorSpec,
+  ADVISOR_ZP_RANGE, DEFAULT_MOTOR_EFFICIENCY, RECOMMEND_ZP_RANGE, SINGLE_STAGE_ZP_RANGE, analyzeJointMotor, checkMotor, computeArm,
+  defaultArmInputs, hasMotorTorque, motorZpSet, normalizeArmInputs, normalizeMotor, ratioLabel, recommendRatio, summarizeAllJoints,
+  validateMotor, type MotorSpec,
 } from '..';
 
 const NEMA17: MotorSpec = { Tpeak_Nm: 0.45, efficiency: 0.85 };
@@ -28,15 +28,19 @@ describe('recommendRatio: hand-computed cases (0.45 N·m NEMA 17, 85%)', () => {
     expect(r.reasons[0]).toBe('Needs ≥ 23.0:1 for 8.81 N·m (T_des) with a 0.45 N·m motor at 85% efficiency.');
   });
 
-  it('J3: T_des 3.38 -> 8.84 -> 9:1 (Zp 10), below the advisor range', () => {
+  it('J3: T_des 3.38 -> 8.84 -> 11:1 (Zp 12), the smallest Zp of the advisor range; 9:1 (Zp 10) only as information', () => {
+    // CLAUDE.md Addition 8: the recommended Zp respects the advisor's Zp range (12 to 26)
     const r = recommendRatio({ Treq: 2.25, Tdes: 3.38 }, NEMA17);
     expect(r.ratioMin).toBeCloseTo(3.38 / 0.3825, 6); // 8.8366
-    expect(r.Zp).toBe(10);
-    expect(r.ratio).toBe(9);
-    expect(r.inAdvisorRange).toBe(false);
-    expect(r.status).toBe('warning');
-    expect(r.reasons.join(' ')).toMatch(/outside the Design Advisor/);
-    expect(r.outputPeak_Nm).toBeCloseTo(0.3825 * 9, 9);
+    expect(r.Zp).toBe(12);
+    expect(r.ratio).toBe(11);
+    expect(r.inAdvisorRange).toBe(true);
+    expect(r.status).toBe('ok');
+    expect(r.wideZp).toBe(10);
+    expect(r.reasons.join(' ')).toMatch(/A 9:1 \(Zp 10\) stage would also carry it, but it lies outside the Design Advisor’s range \(Zp 12 to 26\)/);
+    expect(r.outputPeak_Nm).toBeCloseTo(0.3825 * 11, 9);
+    // exactly the smallest Zp that "ratio from motor" searches
+    expect(motorZpSet(r).zps[0]).toBe(r.Zp);
   });
 
   it('a ratio exactly on an integer does not round up (24.0 -> 24:1)', () => {
@@ -45,34 +49,50 @@ describe('recommendRatio: hand-computed cases (0.45 N·m NEMA 17, 85%)', () => {
     expect(r.ratio).toBe(24);
   });
 
-  it('a tiny load is lifted to the smallest cycloidal ratio (Zp 8)', () => {
+  it('a tiny load is lifted to the smallest ratio of the advisor range (Zp 12)', () => {
     const r = recommendRatio({ Treq: 0.05, Tdes: 0.1 }, NEMA17);
     expect(r.ratioMin).toBeLessThan(1);
-    expect(r.Zp).toBe(8);
-    expect(r.ratio).toBe(7);
-    expect(r.reasons.join(' ')).toMatch(/at least 7:1/);
-    expect(r.inAdvisorRange).toBe(false);
+    expect(r.Zp).toBe(12);
+    expect(r.ratio).toBe(11);
+    expect(r.reasons.join(' ')).toMatch(/the smallest ratio in the Design Advisor’s range \(Zp 12 to 26\) is 11:1 \(Zp 12\)/);
+    expect(r.inAdvisorRange).toBe(true);
+    expect(r.wideZp).toBe(8);
+    // over every single-stage Zp it is lifted to the 7:1 minimum of a cycloidal stage instead
+    const w = recommendRatio({ Treq: 0.05, Tdes: 0.1 }, NEMA17, { zpRange: SINGLE_STAGE_ZP_RANGE });
+    expect(w.Zp).toBe(8);
+    expect(w.inAdvisorRange).toBe(false);
+    expect(w.status).toBe('warning');
+    expect(w.reasons.join(' ')).toMatch(/smallest ratio in the allowed range \(Zp 8 to 60\) is 7:1 \(Zp 8\)/);
   });
 
   it('a zero load still gives a ratio and no NaN', () => {
     const r = recommendRatio({ Treq: 0, Tdes: 0 }, NEMA17);
-    expect(r.Zp).toBe(8);
+    expect(r.Zp).toBe(12);
     expect(r.marginPeak).toBeNull();
     expect(JSON.stringify(r)).not.toMatch(/NaN|null.*Infinity/);
   });
 
-  it('continuous torque can set ratio_min', () => {
-    // peak: 8.81/(0.85*0.45)=23.03 ; continuous: 5.87/(0.85*0.2)=34.53 -> 35:1 (Zp 36)
+  it('continuous torque can set ratio_min (here above the advisor range: infeasible, a 35:1 stage as information)', () => {
+    // peak: 8.81/(0.85*0.45)=23.03 ; continuous: 5.87/(0.85*0.2)=34.53 -> above the advisor's 25:1 (Zp 26)
     const r = recommendRatio({ Treq: 5.87, Tdes: 8.81 }, { ...NEMA17, Tcont_Nm: 0.2 });
     expect(r.ratioMinCont).toBeCloseTo(5.87 / 0.17, 6);
     expect(r.minSetBy).toBe('continuous');
     expect(r.ratioMin).toBeCloseTo(34.5294, 3);
-    expect(r.ratio).toBe(35);
-    expect(r.Zp).toBe(36);
-    expect(r.inAdvisorRange).toBe(false);
-    expect(r.singleStageSensible).toBe(true);
-    expect(r.outputCont_Nm).toBeCloseTo(0.85 * 0.2 * 35, 9);
-    expect(r.marginCont).toBeCloseTo((0.85 * 0.2 * 35) / 5.87, 9);
+    expect(r.status).toBe('infeasible');
+    expect(r.infeasibleBy).toBe('range');
+    expect(r.Zp).toBeNull();
+    expect(r.wideZp).toBe(36);
+    expect(r.headline).toBe('Needs 34.5:1, above 25:1 (Zp 26)');
+    // the last two reasons (what the Gearbox page shows) say why, and what a single stage outside the range would need
+    expect(r.reasons.slice(-2).join(' ')).toMatch(/Not possible within the Design Advisor’s range \(Zp 12 to 26\).* a single stage of 35:1 \(Zp 36\) would carry it/);
+    // over every single-stage Zp: 35:1 (Zp 36)
+    const w = recommendRatio({ Treq: 5.87, Tdes: 8.81 }, { ...NEMA17, Tcont_Nm: 0.2 }, { zpRange: SINGLE_STAGE_ZP_RANGE });
+    expect(w.ratio).toBe(35);
+    expect(w.Zp).toBe(36);
+    expect(w.inAdvisorRange).toBe(false);
+    expect(w.singleStageSensible).toBe(true);
+    expect(w.outputCont_Nm).toBeCloseTo(0.85 * 0.2 * 35, 9);
+    expect(w.marginCont).toBeCloseTo((0.85 * 0.2 * 35) / 5.87, 9);
   });
 
   it('peak still wins when the continuous rating is generous', () => {
@@ -81,25 +101,60 @@ describe('recommendRatio: hand-computed cases (0.45 N·m NEMA 17, 85%)', () => {
     expect(r.ratio).toBe(24);
   });
 
-  it('more than 40:1 in one stage is flagged but still recommended', () => {
-    const r = recommendRatio({ Treq: 10, Tdes: 15 }, NEMA17); // 15/0.3825 = 39.2 -> 40:1: sensible edge
+  it('over every single-stage Zp, more than 40:1 is flagged but still recommended (the advisor range stops at 25:1)', () => {
+    const opts = { zpRange: SINGLE_STAGE_ZP_RANGE };
+    const r = recommendRatio({ Treq: 10, Tdes: 15 }, NEMA17, opts); // 15/0.3825 = 39.2 -> 40:1: sensible edge
     expect(r.ratio).toBe(40);
     expect(r.singleStageSensible).toBe(true);
-    const r2 = recommendRatio({ Treq: 10, Tdes: 16 }, NEMA17); // 41.83 -> 42:1
+    const r2 = recommendRatio({ Treq: 10, Tdes: 16 }, NEMA17, opts); // 41.83 -> 42:1
     expect(r2.ratio).toBe(42);
     expect(r2.Zp).toBe(43);
     expect(r2.singleStageSensible).toBe(false);
     expect(r2.status).toBe('warning');
     expect(r2.reasons.join(' ')).toMatch(/more than a single cycloidal stage/);
+    // with the default (advisor) range both are infeasible by range, with the single stage as information
+    const d = recommendRatio({ Treq: 10, Tdes: 16 }, NEMA17);
+    expect(d.status).toBe('infeasible');
+    expect(d.infeasibleBy).toBe('range');
+    expect(d.wideZp).toBe(43);
   });
 
   it('beyond the Zp range is infeasible by range', () => {
-    const r = recommendRatio({ Treq: 20, Tdes: 30 }, NEMA17); // 78.4:1 > 59:1
+    const r = recommendRatio({ Treq: 20, Tdes: 30 }, NEMA17); // 78.4:1 > 25:1, and > 59:1 of any single stage
     expect(r.status).toBe('infeasible');
     expect(r.infeasibleBy).toBe('range');
     expect(r.Zp).toBeNull();
-    expect(r.headline).toMatch(/too high for one stage/);
-    expect(RECOMMEND_ZP_RANGE).toEqual({ min: 8, max: 60 });
+    expect(r.wideZp).toBeNull();
+    expect(r.headline).toBe('Needs 78.4:1, above 25:1 (Zp 26)');
+    expect(r.reasons.join(' ')).not.toMatch(/a single stage of/);
+    expect(RECOMMEND_ZP_RANGE).toEqual(ADVISOR_ZP_RANGE);
+    expect(SINGLE_STAGE_ZP_RANGE).toEqual({ min: 8, max: 60 });
+  });
+
+  it('the recommendation is always the smallest Zp of the "ratio from motor" set (brute force, 5000 random motors)', () => {
+    let s = 12345;
+    const rnd = () => { s = (s * 1664525 + 1013904223) % 4294967296; return s / 4294967296; };
+    for (let k = 0; k < 5000; k++) {
+      const Tpeak = Math.round((0.05 + rnd() * 2) * 1000) / 1000;
+      const m: MotorSpec = {
+        Tpeak_Nm: Tpeak,
+        Tcont_Nm: rnd() < 0.5 ? Math.round(Tpeak * (0.2 + 0.8 * rnd()) * 1000) / 1000 : null,
+        maxSpeed_rpm: rnd() < 0.6 ? Math.round(100 + rnd() * 4000) : null,
+        requiredSpeed_degps: rnd() < 0.6 ? Math.round(10 + rnd() * 600) : null,
+        efficiency: Math.round((0.5 + rnd() * 0.5) * 100) / 100,
+      };
+      const Treq = Math.round(rnd() * 10 * 1000) / 1000;
+      const load = { Treq, Tdes: Math.max(Math.round(Treq * 1.5 * 1000) / 1000, 1) };
+      const passes = (z: number) => { const c = checkMotor(load, m, 'cycloidal', z); return c.peakOk && c.contOk !== false && c.speedOk !== false; };
+      const brute = (lo: number, hi: number) => { for (let z = lo; z <= hi; z++) if (passes(z)) return z; return null; };
+      const r = recommendRatio(load, m);
+      expect(r.Zp, `motor ${k}`).toBe(brute(12, 26));
+      expect(r.wideZp, `motor ${k} wide`).toBe(brute(8, 60));
+      const set = motorZpSet(r);
+      expect(set.feasible, `motor ${k} set`).toBe(r.Zp != null);
+      if (r.Zp != null) expect(set.zps[0]).toBe(r.Zp);
+      if (r.Zp == null) expect(r.status).toBe('infeasible');
+    }
   });
 
   it('a custom Zp range is honoured', () => {
@@ -114,12 +169,12 @@ describe('recommendRatio: speed limits', () => {
     // 1000 rpm = 6000 deg/s; at 300 deg/s -> ratio_max 20
     const r = recommendRatio({ Treq: 2.25, Tdes: 3.38 }, { ...NEMA17, maxSpeed_rpm: 1000, requiredSpeed_degps: 300 });
     expect(r.ratioMax).toBeCloseTo(20, 9);
-    expect(r.ratio).toBe(9);
-    expect(r.status).toBe('warning'); // Zp 10 is below the advisor range, but feasible
-    // output speed at 9:1 = 6000 / 9 = 666.7 deg/s = 111.1 rpm
-    expect(r.outputSpeed_degps).toBeCloseTo(6000 / 9, 9);
-    expect(r.outputSpeed_rpm).toBeCloseTo(1000 / 9, 9);
-    expect(r.motorSpeedNeeded_rpm).toBeCloseTo((300 * 9) / 6, 9); // 450 rpm
+    expect(r.ratio).toBe(11); // torque allows 9:1, the advisor range starts at 11:1 (Zp 12), the speed allows up to 20:1
+    expect(r.status).toBe('ok');
+    // output speed at 11:1 = 6000 / 11 = 545.5 deg/s = 90.9 rpm
+    expect(r.outputSpeed_degps).toBeCloseTo(6000 / 11, 9);
+    expect(r.outputSpeed_rpm).toBeCloseTo(1000 / 11, 9);
+    expect(r.motorSpeedNeeded_rpm).toBeCloseTo((300 * 11) / 6, 9); // 550 rpm
   });
 
   it('a speed cap below the torque requirement is infeasible, with a way out', () => {
@@ -149,10 +204,39 @@ describe('recommendRatio: speed limits', () => {
     expect(r.reasons.join(' ')).toMatch(/no whole-number ratio fits between 23\.0:1 and 23\.5:1/);
   });
 
-  it('a speed cap below the 7:1 minimum says so', () => {
+  it('a speed cap below the 11:1 minimum of the advisor range says so', () => {
     const r = recommendRatio({ Treq: 0.1, Tdes: 0.2 }, { ...NEMA17, maxSpeed_rpm: 100, requiredSpeed_degps: 300 }); // ratio_max 2
     expect(r.status).toBe('infeasible');
-    expect(r.reasons.join(' ')).toMatch(/below the 7:1 minimum/);
+    expect(r.infeasibleBy).toBe('speed');
+    expect(r.reasons.join(' ')).toMatch(/below the 11:1 minimum of the Design Advisor’s range \(Zp 12 to 26\)/);
+    expect(r.wideZp).toBeNull(); // 2:1 is below every single stage too
+  });
+
+  it('a pure speed problem suggests only a faster motor or a slower joint, never a (weaker) motor torque', () => {
+    // 0.45 N·m, T_des 1: torque needs only 2.6:1, but 100 rpm and 100 deg/s allow at most 6:1 (below 11:1)
+    const r = recommendRatio({ Treq: 0.5, Tdes: 1 }, { ...NEMA17, maxSpeed_rpm: 100, requiredSpeed_degps: 100 });
+    expect(r.status).toBe('infeasible');
+    expect(r.infeasibleBy).toBe('speed');
+    const options = r.reasons[r.reasons.length - 1];
+    expect(options).toMatch(/^Options: /);
+    expect(options).not.toMatch(/peak torque/); // it used to offer "at least 0.168 N·m peak torque (at 7:1)"
+    expect(options).not.toMatch(/lower service factor/);
+    expect(options).toMatch(/reaches 183 rpm \(at 11:1\)/); // 100 * 11 / 6
+    expect(options).toMatch(/at most 54\.5 deg\/s \(at 11:1\)/); // 100 * 6 / 11
+    // the speed allows 6:1 at most: below any single stage (7:1), so no stage outside the range either
+    expect(r.wideZp).toBeNull();
+  });
+
+  it('a speed cap inside the single-stage range offers that Zp as an option outside the advisor range', () => {
+    // torque needs 5.2:1, 1000 rpm at 631.6 deg/s allows 9.5:1: no Zp of 12..26, but 7:1 (Zp 8) would do
+    const r = recommendRatio({ Treq: 1, Tdes: 2 }, { ...NEMA17, maxSpeed_rpm: 1000, requiredSpeed_degps: 6000 / 9.5 });
+    expect(r.status).toBe('infeasible');
+    expect(r.infeasibleBy).toBe('speed');
+    expect(r.wideZp).toBe(8);
+    const options = r.reasons[r.reasons.length - 1];
+    expect(options).toMatch(/7:1 \(Zp 8\), outside the Design Advisor’s range \(Zp 12 to 26\)/);
+    expect(options).not.toMatch(/peak torque/); // torque is not the problem
+    expect(options).toMatch(/reaches 1158 rpm \(at 11:1\)/); // 631.58 deg/s * 11 / 6 = 1157.9 rpm
   });
 
   it('only one of the two speeds gives no ratio_max but still informs', () => {
@@ -207,6 +291,10 @@ describe('recommendRatio: validation and NaN safety', () => {
     expect(validateMotor({ Tpeak_Nm: 1, efficiency: 0.5 }).warnings[0]).toMatch(/unusually low/);
     expect(validateMotor({ Tpeak_Nm: 1, efficiency: NaN }).errors[0]).toBe('Gearbox efficiency is not a number');
     expect(validateMotor(null)).toEqual({ errors: [], warnings: [] });
+    // a direct-drive servo does not use the gearbox efficiency, so it is not checked (the field is hidden for servos)
+    expect(validateMotor({ Tpeak_Nm: 1, efficiency: 0.05 }, 'servo')).toEqual({ errors: [], warnings: [] });
+    expect(validateMotor({ Tpeak_Nm: 1, efficiency: NaN }, 'servo').errors).toEqual([]);
+    expect(validateMotor({ Tpeak_Nm: -1, efficiency: 0.05 }, 'servo').errors).toEqual(['Motor peak torque must be > 0 N·m']);
   });
 
   it('normalizeMotor fills the efficiency default and drops junk', () => {
@@ -306,6 +394,12 @@ describe('checkMotor: servo joints', () => {
     expect(c.speedOk).toBe(true);
     expect(c.outputPeak_Nm).toBe(1.2);
   });
+
+  it('an efficiency left over from a cycloidal drive does not invalidate a servo (it is not used)', () => {
+    const m: MotorSpec = { Tpeak_Nm: 1.2, efficiency: 0.05 };
+    expect(checkMotor({ Treq: 0.32, Tdes: 0.48 }, m, 'servo').status).toBe('ok');
+    expect(checkMotor({ Treq: 0.32, Tdes: 0.48 }, m, 'cycloidal', 18).status).toBe('invalid'); // a gearbox does use it
+  });
 });
 
 describe('motorZpSet (advisor ratio mode "From motor")', () => {
@@ -364,9 +458,9 @@ describe('default arm with a 0.45 N·m motor on J1..J4', () => {
     });
     // J1 T_des max(1.5 * 0.70, 1.0); J2 8.81; J3 3.38; J4 floor 1.0
     expect(got[1]).toEqual(['J2', 8.81, 23.03, 25]);
-    expect(got[2]).toEqual(['J3', 3.38, 8.82, 10]);
-    expect(got[3][3]).toBe(8); // J4: 1.0 / 0.3825 = 2.61 -> floor of 7:1 -> Zp 8
-    expect(got[0][3]).toBe(8); // J1: 1.055 / 0.3825 = 2.76 -> Zp 8
+    expect(got[2]).toEqual(['J3', 3.38, 8.82, 12]); // 8.82:1 -> the advisor range starts at 11:1 (Zp 12)
+    expect(got[3][3]).toBe(12); // J4: 1.0 / 0.3825 = 2.61 -> lifted to 11:1 -> Zp 12
+    expect(got[0][3]).toBe(12); // J1: 1.055 / 0.3825 = 2.76 -> Zp 12
   });
 
   it('adding a motor does not change the arm result or the default arm', () => {
@@ -405,7 +499,9 @@ describe('default arm with a 0.45 N·m motor on J1..J4', () => {
     expect(summarizeAllJoints(broken, {}).servos[0].motor!.check.status).toBe('invalid');
   });
 
-  it('analyzeJointMotor returns null without motor data', () => {
+  it('analyzeJointMotor returns null without motor data (or without a joint)', () => {
     expect(analyzeJointMotor({ drive: 'cycloidal' }, { Treq: 1, Tdes: 2 }, 18)).toBeNull();
+    expect(analyzeJointMotor(null, { Treq: 1, Tdes: 2 }, 18)).toBeNull();
+    expect(analyzeJointMotor(undefined, { Treq: 1, Tdes: 2 }, 18)).toBeNull();
   });
 });

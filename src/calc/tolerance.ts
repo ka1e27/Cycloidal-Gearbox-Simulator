@@ -40,16 +40,25 @@
 //   length <= innerHolePosition; eps_d ~ U(+-innerPinDiaTol/2); a larger real eccentricity, de < 0 here, presses every
 //   pin further into its hole). phi+ = min over t_k . u < 0 of gin_k / (Rw |t_k . u|), phi- over t_k . u > 0.
 //   With equal gaps this is 2 (dh/2) / (Rw max_k |t_k . u|) for a symmetric pattern (the brief's formula).
-// Output backlash = ring + inner, per theta; the statistics take the max over 24 samples of one outer pin pitch
-//   (theta in [0, 2 pi/Zp)).
+// Output backlash = ring + inner, per theta, sampled at 24 input angles of one outer pin pitch (theta in [0, 2 pi/Zp)).
+// A full turn of a build (Monte Carlo): its per-pin and per-hole errors stay with their pins and holes while the
+//   geometry repeats every pitch, so over one input turn the build meets the one-pitch geometry in Zp alignments: at
+//   theta + m pitch, pin i plays the part of pin i - m (n_i(theta + m pitch) = R(m pitch) n_{i-m}(theta), same arm and
+//   n . u). Every random build is therefore evaluated on the one-pitch samples for all Zp cyclic shifts m of its pin
+//   draws (shiftedRingGaps: gap of slot j = the draws of pin j + m, its position vector turned by -m pitch), which covers
+//   the whole turn; its inner pins are taken at the same input angles theta + m pitch. The inner holes bind when the
+//   smallest gap over a turn is negative, in closed form: p_k . u reaches -|p_k|, so min gin_k = ibase_k + de - |p_k|.
+//   The per-build backlash is the max over all Zp x 24 samples (the ring part exact only where its bounds, t = 0 below and
+//   (g_i + c_b)/|arm_i| above, can beat the best so far), its Kc the max over Zp x 8 samples. The design and worst-case
+//   builds are the same at every pin, so for them one pitch is the whole turn.
 //   design: no random errors, the bushing play at its mean (play/2), the hole play 0 (a position error with mean 0).
 //   worst: the full bushing play and every random term at its gap-widening limit for every pin separately
 //   (eps_p = +dp, d_i . n_i = -(dQ + holePlay), eps_r = -tol/2, -de (n_i . u) = +eccError |n_i . u|, p_k . u = +dh_pos,
 //   eps_d = -tol/2, inner de = +eccError). Every Monte Carlo gap is <= this one, pin by pin, and the free rotation only
 //   grows with the gaps, so p50 <= p95 <= worst always holds. design <= p50 does not have to hold: the tightest of the
 //   randomly scattered pins limits the rotation, so random errors usually take some backlash away.
-//   Monte Carlo: p50 / p95 over the free builds (no interference anywhere) of the per-trial max over theta; shown only
-//   when at least min(50, trials) builds are free (else NaN).
+//   Monte Carlo: p50 / p95 over the free builds (no interference anywhere in a turn) of the per-trial max over the turn;
+//   shown only when at least min(50, trials) builds are free (else NaN).
 //   Binding: worst-case minimum gap at t = 0 = drp - (dp + dQ + holePlay + pinDiaTol/2 + de max_i |n_i . u|) (the
 //   bushing play counts 0; integral: drp - (2 dp + de max |n . u|)); required profile clearance = that stack. Inner holes
 //   the same: dh/2 - (innerHolePosition + innerPinDiaTol/2 + eccError). max |n . u| = 1 for every design (the pin in
@@ -60,7 +69,8 @@
 //   F_i = k max(0, arm_i psi - g_i), solve sum F_i arm_i = 1000 T share (N*mm) for psi (exactly: the moment is piecewise
 //   linear in psi, the breakpoints g_i/arm_i are walked in order; with a negative gap, a press fit, psi may be < 0).
 //   Kc = max F_i / max F_i,rigid with F_i,rigid = 1000 arm_i / sum arm_j^2 x T share (the engine's rigid distribution).
-//   Strength: T = T_des; life: T = T_req. 8 theta samples over one pitch, max over theta per trial, p50 / p95 over trials.
+//   Strength: T = T_des; life: T = T_req. 8 theta samples over one pitch for each of the Zp shifts (a full turn), max per
+//   trial, p50 / p95 over the free trials.
 //   k = 1 / (1/k_c + 1/k_b):
 //     contact (Hertz line contact, approach of the cylinder centres), secant k_c = F/delta_c at the rigid peak pin force
 //       F = F_unit T share (T_des for strength, T_req for life and stiffness):
@@ -72,7 +82,8 @@
 //       integral ring: rigid.
 // Torsional stiffness: psi(T) = 1000 T share / (k sum_{arm>0} arm^2) with zero gaps (rigid sharing); K_t = T/psi at T_req,
 //   at the theta (24 per pitch) with the smallest sum arm^2. Inner pins, standoffs and the housing are not included.
-// Sensitivity: backlash share = worst-loose backlash with only that term at its value (all others 0, plays included);
+// Sensitivity: backlash share = share of the worst-case backlash: the worst-loose backlash with only that term at its value
+//   (all others 0, plays and the deliberate clearances included), not a variance;
 //   Kc share = variance of the strength Kc from a small Monte Carlo with only that random term (the profile clearance
 //   kept, since it is a deliberate value, not a random one).
 
@@ -338,11 +349,34 @@ export function normalizeToleranceSpec(raw: unknown): ToleranceSpec {
   const r = raw as Record<string, unknown>;
   const out = { ...d };
   for (const k of TOLERANCE_MM_FIELDS) if (fin(r[k])) out[k] = r[k] as number;
-  if (fin(r.mcTrials)) out.mcTrials = r.mcTrials === OLD_DEFAULT_MC_TRIALS ? DEFAULT_MC_TRIALS : r.mcTrials as number;
+  // any typed count is kept, 400 included: the old 400-build default moves once, in migrateOldTrialsDefault
+  if (fin(r.mcTrials)) out.mcTrials = r.mcTrials as number;
   if (fin(r.seed)) out.seed = r.seed as number;
   out.fitMode = r.fitMode === 'statistical' ? 'statistical' : 'worst';
   if (fin(r.bindTarget)) out.bindTarget = r.bindTarget as number;
   return out;
+}
+
+/**
+ * One-time migration of a stored session or imported file: a spec that still carries the old 400-build default
+ * (OLD_DEFAULT_MC_TRIALS, saved before 2026-10) moves to DEFAULT_MC_TRIALS. Call it once per stored session (guarded by a
+ * flag, like the DXF clearance migration in src/ui/session.ts), never on every read: normalizeToleranceSpec and
+ * toleranceOf keep any typed count, so a 400 typed after the migration sticks. A missing spec is left missing.
+ */
+export function migrateOldTrialsDefault<T extends { tolerance?: ToleranceSpec | null }>(inputs: T): T {
+  const t = inputs?.tolerance;
+  if (!t || typeof t !== 'object' || t.mcTrials !== OLD_DEFAULT_MC_TRIALS) return inputs;
+  return { ...inputs, tolerance: { ...t, mcTrials: DEFAULT_MC_TRIALS } };
+}
+
+/** The same for every gearbox of a session (keyed by slot); returns the same object when nothing changes. */
+export function migrateOldTrialsDefaults<T extends { tolerance?: ToleranceSpec | null }>(gearboxes: Record<string, T>): Record<string, T> {
+  let out: Record<string, T> | null = null;
+  for (const [k, g] of Object.entries(gearboxes ?? {})) {
+    const m = migrateOldTrialsDefault(g);
+    if (m !== g) (out ??= { ...gearboxes })[k] = m;
+  }
+  return out ?? gearboxes;
 }
 
 type ToleranceHolder = Pick<GearboxInputs, 'tolerance'> & { rr?: number; outerPin?: { construction?: string } };
@@ -375,10 +409,26 @@ export function validateToleranceSpec(t: ToleranceSpec): Partial<Record<keyof To
   return e;
 }
 
-/** The DXF allowances that come from the tolerance spec (one source of truth). */
-export function dxfClearancesOf(inputs: ToleranceHolder): { profileClearance: number; pinHoleClearance: number; innerHoleClearance: number } {
+/**
+ * The DXF allowances that come from the tolerance spec (one source of truth): the disc profile offset, the outer pin
+ * holes in the plates (2 x hole play), the Zw disc holes and the bushing bore on its bolt (2 x bushing play).
+ */
+export function dxfClearancesOf(inputs: ToleranceHolder): {
+  profileClearance: number; pinHoleClearance: number; innerHoleClearance: number; bushingBoreClearance: number;
+} {
   const t = toleranceOf(inputs);
-  return { profileClearance: t.profileClearance, pinHoleClearance: 2 * t.holePlay, innerHoleClearance: t.innerHoleClearance };
+  return {
+    profileClearance: t.profileClearance, pinHoleClearance: 2 * t.holePlay, innerHoleClearance: t.innerHoleClearance,
+    bushingBoreClearance: 2 * t.bushingPlay,
+  };
+}
+
+/** The tolerance fields the DXF cuts with, and their messages when they are not usable (negative, too large, not a number). */
+export const DXF_TOLERANCE_FIELDS = ['profileClearance', 'innerHoleClearance', 'holePlay', 'bushingPlay'] as const satisfies readonly ToleranceTerm[];
+export function dxfToleranceErrors(inputs: ToleranceHolder): string[] {
+  // the values the DXF cuts with (dxfClearancesOf reads the same normalized spec)
+  const e = validateToleranceSpec(toleranceOf(inputs));
+  return DXF_TOLERANCE_FIELDS.flatMap((k) => (e[k] ? [`Tolerances & backlash: ${e[k]}`] : []));
 }
 
 // ---------------------------------------------------------------------------
@@ -432,8 +482,9 @@ export const PSI_TOL = 1e-8;
 /**
  * Is there a t with |t| <= c and n_i . t >= b_i for every i? Exact for the 2D convex set (half-planes and a disc):
  * t = 0, the points c n_i, the line-circle intersections and the pairwise line intersections are the candidates.
+ * With `out`, a feasible t is written to out[0], out[1] when the answer is yes.
  */
-export function feasibleTranslation(nx: ArrayLike<number>, ny: ArrayLike<number>, b: ArrayLike<number>, c: number): boolean {
+export function feasibleTranslation(nx: ArrayLike<number>, ny: ArrayLike<number>, b: ArrayLike<number>, c: number, out?: Float64Array): boolean {
   const n = b.length;
   const eps = 1e-12 + 1e-9 * Math.abs(c);
   let anyPos = false;
@@ -443,12 +494,13 @@ export function feasibleTranslation(nx: ArrayLike<number>, ny: ArrayLike<number>
     if (b[i] > eps) anyPos = true;
     if (b[i] > -c - eps) act.push(i); // b_i <= -c is satisfied everywhere on the disc
   }
-  if (!anyPos) return true; // t = 0
+  if (!anyPos) { if (out) { out[0] = 0; out[1] = 0; } return true; } // t = 0
   if (!(c > 0)) return false;
   const c2 = c * c * (1 + 1e-9) + 1e-24;
   const ok = (tx: number, ty: number) => {
     if (tx * tx + ty * ty > c2) return false;
     for (const i of act) if (nx[i] * tx + ny[i] * ty < b[i] - eps) return false;
+    if (out) { out[0] = tx; out[1] = ty; }
     return true;
   };
   for (const i of act) if (ok(c * nx[i], c * ny[i])) return true;
@@ -471,6 +523,14 @@ export function feasibleTranslation(nx: ArrayLike<number>, ny: ArrayLike<number>
     }
   }
   return false;
+}
+
+/** Does this one translation t satisfy feasibleTranslation's test (same tolerances)? A cheap certificate before the exact test. */
+function translationFits(nx: ArrayLike<number>, ny: ArrayLike<number>, b: ArrayLike<number>, c: number, tx: number, ty: number): boolean {
+  if (tx * tx + ty * ty > c * c * (1 + 1e-9) + 1e-24) return false;
+  const eps = 1e-12 + 1e-9 * Math.abs(c);
+  for (let i = 0; i < b.length; i++) if (nx[i] * tx + ny[i] * ty < b[i] - eps) return false;
+  return true;
 }
 
 export interface FreeRotation {
@@ -532,6 +592,24 @@ export function innerFreeRotation(tu: ArrayLike<number>, gin: ArrayLike<number>,
     minus: Number.isFinite(minus) ? Math.max(0, minus) : 0,
     interference,
   };
+}
+
+/**
+ * Outer gaps of a build at input angle theta + m pitch, written in the slots of the one-pitch geometry `g` at theta (see
+ * the header): slot j is played by pin i = (j + m) mod Zp, whose position error (dx_i, dy_i) is turned by -m pitch.
+ * `base`, `dx`, `dy` are per pin, `de` the signed eccentricity term (gap - de n.u), `deAbs` a per-slot gap-widening
+ * eccentricity bound (0 for a random build). With m = 0 these are the gaps at theta itself.
+ */
+export function shiftedRingGaps(
+  base: ArrayLike<number>, dx: ArrayLike<number>, dy: ArrayLike<number>, de: number, deAbs: number,
+  g: ToleranceGeometry, m: number, out: Float64Array,
+): Float64Array {
+  const Zp = out.length;
+  const mm = ((Math.round(m) % Zp) + Zp) % Zp;
+  const a = (TWO_PI * mm) / Zp;
+  const d = { base, dx, dy, de, deAbs } as unknown as Draw;
+  gapsShift(d, g, mm, Math.cos(a), Math.sin(a), out);
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -840,6 +918,70 @@ interface Prepared {
   kLife: number;
   Tstr: number;
   Tlife: number;
+  /** Full-turn tables and scratch (shared by the Prepared copies of one analysis), see fullTurnOf */
+  turn: FullTurn;
+}
+
+/** What a full turn of a random build needs beyond the one-pitch geometry (fullTurnOf). */
+interface FullTurn {
+  /** Backlash samples per pitch (the first nB entries of the geometry list) */
+  nB: number;
+  /** cos / sin of m pitch, m = 0..Zp-1 (the cyclic shifts) */
+  cosM: Float64Array;
+  sinM: Float64Array;
+  /** Inner pins at theta_s + m pitch, index m nB + s: u and t_k . u */
+  innerUx: Float64Array;
+  innerUy: Float64Array;
+  innerTu: Float64Array[];
+  /** Per entry of the geometry list: the loaded slots (arm > 0), sum arm^2 and the largest arm (Kc) */
+  loaded: { idx: Int32Array; sumA2: number; aMax: number }[];
+  /** scratch */
+  g: Float64Array;
+  b: Float64Array;
+  gi: Float64Array;
+  ub: Float64Array;
+  inner: Float64Array;
+  cand: Int32Array;
+  ord: Int32Array;
+  brk: Float64Array;
+  kc: Float64Array;
+  tq: Float64Array;
+  tp: Float64Array;
+  /** the draws of the current shift in slot order (shiftDraws) */
+  xr: Float64Array;
+  yr: Float64Array;
+  br: Float64Array;
+}
+
+function fullTurnOf(Zp: number, Zw: number, Rp: number, e: number, rr: number, nB: number, geo: readonly ToleranceGeometry[]): FullTurn {
+  const pitch = TWO_PI / Zp;
+  const n = Zp * nB;
+  const cosM = new Float64Array(Zp), sinM = new Float64Array(Zp);
+  for (let m = 0; m < Zp; m++) { cosM[m] = Math.cos(pitch * m); sinM[m] = Math.sin(pitch * m); }
+  const innerUx = new Float64Array(n), innerUy = new Float64Array(n);
+  const innerTu: Float64Array[] = [];
+  for (let m = 0; m < Zp; m++) {
+    for (let s = 0; s < nB; s++) {
+      // m = 0 is the one-pitch sample itself (same expression, same bits)
+      const gm = m === 0 ? geo[s] : toleranceGeometryAt(Zp, Rp, e, rr, Zw, pitch * m + (pitch * s) / nB);
+      innerUx[m * nB + s] = gm.ux; innerUy[m * nB + s] = gm.uy; innerTu.push(gm.tu);
+    }
+  }
+  const loaded = geo.map((gm) => {
+    const idx: number[] = [];
+    let sumA2 = 0, aMax = 0;
+    for (let i = 0; i < Zp; i++) {
+      const a = gm.arm[i];
+      if (a > 0) { idx.push(i); sumA2 += a * a; if (a > aMax) aMax = a; }
+    }
+    return { idx: Int32Array.from(idx), sumA2, aMax };
+  });
+  return {
+    nB, cosM, sinM, innerUx, innerUy, innerTu, loaded,
+    g: new Float64Array(Zp), b: new Float64Array(Zp), gi: new Float64Array(Zw), ub: new Float64Array(n),
+    inner: new Float64Array(n), cand: new Int32Array(n), ord: new Int32Array(Zp), brk: new Float64Array(Zp), kc: new Float64Array(2),
+    tq: new Float64Array(2), tp: new Float64Array(2), xr: new Float64Array(Zp), yr: new Float64Array(Zp), br: new Float64Array(Zp),
+  };
 }
 
 /** One build: per-pin random terms (fixed over theta) and the eccentricity error. */
@@ -906,30 +1048,69 @@ function fixedBuild(p: Prepared, t: ToleranceSpec, mode: 'design' | 'worst'): Dr
   };
 }
 
-function ringGaps(d: Draw, g: ToleranceGeometry, out: Float64Array): Float64Array {
-  for (let i = 0; i < out.length; i++) {
-    out[i] = d.base[i] - (d.dx[i] * g.nx[i] + d.dy[i] * g.ny[i]) - d.de * g.nu[i] + d.deAbs * Math.abs(g.nu[i]);
+/** Outer gaps of a build for shift m (cos / sin of m pitch given), every slot or only the listed ones. See shiftedRingGaps. */
+function gapsShift(d: Draw, g: ToleranceGeometry, m: number, c: number, s: number, out: Float64Array, only?: Int32Array): void {
+  const Zp = out.length;
+  const n = only ? only.length : Zp;
+  for (let q = 0; q < n; q++) {
+    const j = only ? only[q] : q;
+    let i = j + m;
+    if (i >= Zp) i -= Zp;
+    const x = d.dx[i], y = d.dy[i];
+    const xr = x * c + y * s, yr = y * c - x * s;
+    out[j] = d.base[i] - (xr * g.nx[j] + yr * g.ny[j]) - d.de * g.nu[j] + d.deAbs * Math.abs(g.nu[j]);
   }
+}
+
+/**
+ * The draws of shift m in slot order, once per shift: slot j gets pin (j + m) mod Zp's base gap and its position error
+ * turned by -m pitch. gapsFromShift then gives exactly gapsShift's numbers for any sample of that shift.
+ */
+function shiftDraws(d: Draw, m: number, c: number, s: number, xr: Float64Array, yr: Float64Array, br: Float64Array): void {
+  const Zp = br.length;
+  for (let j = 0; j < Zp; j++) {
+    let i = j + m;
+    if (i >= Zp) i -= Zp;
+    const x = d.dx[i], y = d.dy[i];
+    xr[j] = x * c + y * s; yr[j] = y * c - x * s; br[j] = d.base[i];
+  }
+}
+
+function gapsFromShift(xr: Float64Array, yr: Float64Array, br: Float64Array, d: Draw, g: ToleranceGeometry, out: Float64Array, off = 0, only?: Int32Array): void {
+  const n = only ? only.length : br.length;
+  for (let q = 0; q < n; q++) {
+    const j = only ? only[q] : q;
+    out[off + j] = br[j] - (xr[j] * g.nx[j] + yr[j] * g.ny[j]) - d.de * g.nu[j] + d.deAbs * Math.abs(g.nu[j]);
+  }
+}
+
+function innerGaps(d: Draw, ux: number, uy: number, out: Float64Array): Float64Array {
+  for (let k = 0; k < out.length; k++) out[k] = d.ibase[k] + d.ide + (d.px[k] * ux + d.py[k] * uy);
   return out;
 }
 
-function innerGaps(d: Draw, g: ToleranceGeometry, out: Float64Array): Float64Array {
-  for (let k = 0; k < out.length; k++) out[k] = d.ibase[k] + d.ide + (d.px[k] * g.ux + d.py[k] * g.uy);
-  return out;
+/** The inner holes of a build bind somewhere in a turn: the smallest gap over a turn is ibase_k + de - |p_k| (header). */
+function innerBindsInTurn(d: Draw): boolean {
+  // the same expression as the statistical fit's inner need (so the two agree to the bit)
+  for (let k = 0; k < d.ibase.length; k++) if (d.ibase[k] + d.ide - Math.sqrt(d.px[k] * d.px[k] + d.py[k] * d.py[k]) < 0) return true;
+  return false;
 }
 
 interface BuildEval { total: number; ring: number; inner: number; ringInterf: boolean; innerInterf: boolean }
 
-/** Backlash of one build: max over the theta samples, and whether the ring or the inner holes bind at any of them. */
+/**
+ * Backlash of a build that is the same at every pin (design, worst case): max over the one-pitch samples (one pitch is
+ * the whole turn for it), and whether the ring or the inner holes bind at any of them.
+ */
 function backlashOf(p: Prepared, d: Draw): BuildEval {
   const g = new Float64Array(p.Zp), gi = new Float64Array(p.Zw);
   const c = p.spec.bearingClearance;
   let best: BuildEval = { total: 0, ring: 0, inner: 0, ringInterf: false, innerInterf: false };
   let ringInterf = false, innerInterf = false;
   for (const gm of p.geo) {
-    ringGaps(d, gm, g);
+    gapsShift(d, gm, 0, 1, 0, g);
     const fr = freeRotation(gm.arm, gm.nx, gm.ny, g, c);
-    innerGaps(d, gm, gi);
+    innerGaps(d, gm.ux, gm.uy, gi);
     const ir = innerFreeRotation(gm.tu, gi, p.Rw);
     if (fr.interference) ringInterf = true;
     if (ir.interference) innerInterf = true;
@@ -941,17 +1122,137 @@ function backlashOf(p: Prepared, d: Draw): BuildEval {
   return best;
 }
 
-/** Max Kc over the Kc theta samples for one build, strength and life. */
-function kcOf(p: Prepared, d: Draw): { str: number; life: number } {
-  const g = new Float64Array(p.Zp);
+/**
+ * A random build over a full input turn: the one-pitch samples for all Zp cyclic shifts of its pin draws (header).
+ * Ring binding: some sample with no translation inside the bearing clearance; inner binding: the closed-form minimum.
+ * The backlash (only for a free build) is the max over the Zp x nB samples: a first pass bounds the ring part (t = 0 below,
+ * (g + c_b)/|arm| above) and takes the inner part exactly; the exact ring free rotation is then computed only for the
+ * samples whose upper bound beats the best value found, largest bound first.
+ */
+function randomBuildEval(p: Prepared, d: Draw): BuildEval {
+  const { Zp } = p;
+  const t = p.turn, nB = t.nB;
+  const c = Math.max(0, p.spec.bearingClearance);
+  const innerInterf = innerBindsInTurn(d);
+  const g = t.g, b = t.b, gi = t.gi, ub = t.ub, inn = t.inner, tq = t.tq, tp = t.tp;
+  let best = 0, bestRing = 0, bestInner = 0, haveT = false;
+  for (let m = 0; m < Zp; m++) {
+    shiftDraws(d, m, t.cosM[m], t.sinM[m], t.xr, t.yr, t.br);
+    for (let s = 0; s < nB; s++) {
+      const gm = p.geo[s];
+      gapsFromShift(t.xr, t.yr, t.br, d, gm, g);
+      let minG = Infinity;
+      for (let i = 0; i < Zp; i++) if (g[i] < minG) minG = g[i];
+      if (minG < 0) {
+        for (let i = 0; i < Zp; i++) b[i] = -g[i];
+        // the last translation that fitted is a cheap certificate; else the exact test
+        if (!(haveT && translationFits(gm.nx, gm.ny, b, c, tq[0], tq[1]))) {
+          if (!feasibleTranslation(gm.nx, gm.ny, b, c, tp)) return { total: 0, ring: 0, inner: 0, ringInterf: true, innerInterf };
+          tq[0] = tp[0]; tq[1] = tp[1]; haveT = true;
+        }
+      }
+      const idx = m * nB + s;
+      if (innerInterf) continue; // not free: only the ring binding is still wanted
+      // ring free rotation bounds per direction, as in maxRotation
+      let loP = Infinity, hiP = Infinity, loM = Infinity, hiM = Infinity;
+      for (let i = 0; i < Zp; i++) {
+        const a = gm.arm[i];
+        if (a < -ARM_EPS) {
+          const r = -a;
+          if (g[i] / r < loP) loP = g[i] / r;
+          if ((g[i] + c) / r < hiP) hiP = (g[i] + c) / r;
+        } else if (a > ARM_EPS) {
+          if (g[i] / a < loM) loM = g[i] / a;
+          if ((g[i] + c) / a < hiM) hiM = (g[i] + c) / a;
+        }
+      }
+      const bound = (lo0: number, hi: number): [number, number] => {
+        if (!Number.isFinite(hi)) return [0, 0];
+        const lo = minG >= 0 && Number.isFinite(lo0) ? Math.max(0, lo0) : 0;
+        return !(c > 0) || hi <= lo ? [lo, lo] : [lo, hi];
+      };
+      const [l1, h1] = bound(loP, hiP), [l2, h2] = bound(loM, hiM);
+      const ir = innerFreeRotation(t.innerTu[idx], innerGaps(d, t.innerUx[idx], t.innerUy[idx], gi), p.Rw);
+      const inner = ir.plus + ir.minus;
+      inn[idx] = inner;
+      ub[idx] = h1 + h2 + inner;
+      if (l1 + l2 + inner > best) { best = l1 + l2 + inner; bestRing = l1 + l2; bestInner = inner; }
+    }
+  }
+  if (innerInterf) return { total: 0, ring: 0, inner: 0, ringInterf: false, innerInterf: true };
+  let nc = 0;
+  for (let idx = 0; idx < Zp * nB; idx++) if (ub[idx] > best + PSI_TOL) t.cand[nc++] = idx;
+  if (nc > 0) {
+    const cand = t.cand.subarray(0, nc).sort((x, y) => ub[y] - ub[x]);
+    for (let q = 0; q < nc; q++) {
+      const idx = cand[q];
+      if (!(ub[idx] > best + PSI_TOL)) break;
+      const m = Math.floor(idx / nB), s = idx - m * nB;
+      const gm = p.geo[s];
+      gapsShift(d, gm, m, t.cosM[m], t.sinM[m], g);
+      const fr = freeRotation(gm.arm, gm.nx, gm.ny, g, c);
+      const ring = fr.plus + fr.minus;
+      if (ring + inn[idx] > best) { best = ring + inn[idx]; bestRing = ring; bestInner = inn[idx]; }
+    }
+  }
+  return { total: best, ring: bestRing, inner: bestInner, ringInterf: false, innerInterf: false };
+}
+
+/**
+ * Kc of loadShare for the same gaps at two torques (strength and life) into out[0], out[1], without allocations: the
+ * loaded slots come precomputed, their breakpoints g_i / arm_i are insertion-sorted once (stable, as loadShare's sort).
+ */
+function kcPair(arm: ArrayLike<number>, L: { idx: Int32Array; sumA2: number; aMax: number }, g: Float64Array,
+  k1: number, T1: number, k2: number, T2: number, ord: Int32Array, brk: Float64Array, out: Float64Array): void {
+  const n = L.idx.length;
+  if (!(L.sumA2 > 0)) { out[0] = 1; out[1] = 1; return; }
+  for (let q = 0; q < n; q++) {
+    const j = L.idx[q];
+    const v = g[j] / arm[j];
+    let r = q - 1;
+    while (r >= 0 && brk[r] > v) { brk[r + 1] = brk[r]; ord[r + 1] = ord[r]; r--; }
+    brk[r + 1] = v; ord[r + 1] = j;
+  }
+  const walk = (k: number, T: number): number => {
+    if (!(T > 0) || !(k > 0)) return 1;
+    const target = T / k;
+    let S2 = 0, S1 = 0, psi = 0;
+    for (let q = 0; q < n; q++) {
+      const i = ord[q];
+      S2 += arm[i] * arm[i];
+      S1 += g[i] * arm[i];
+      psi = (target + S1) / S2;
+      if (q + 1 >= n || psi <= brk[q + 1]) break;
+    }
+    let Fmax = 0;
+    for (let q = 0; q < n; q++) {
+      const i = ord[q];
+      const F = k * Math.max(0, arm[i] * psi - g[i]);
+      if (F > Fmax) Fmax = F;
+    }
+    return Fmax / ((T * L.aMax) / L.sumA2);
+  };
+  out[0] = walk(k1, T1);
+  out[1] = walk(k2, T2);
+}
+
+/**
+ * Max Kc of a build over the Kc samples, strength and life, for the first `shifts` cyclic shifts of its pin draws
+ * (1: the samples of one pitch, for builds that are the same at every pin; Zp: a full turn, for random builds).
+ */
+function kcOf(p: Prepared, d: Draw, shifts: number): { str: number; life: number } {
+  const t = p.turn, g = t.g, out = t.kc;
   let str = 0, life = 0;
-  for (const j of p.kcIdx) {
-    const gm = p.geo[j];
-    ringGaps(d, gm, g);
-    const a = loadShare(gm.arm, g, p.kStr, p.Tstr).Kc;
-    const b = loadShare(gm.arm, g, p.kLife, p.Tlife).Kc;
-    if (a > str) str = a;
-    if (b > life) life = b;
+  for (let m = 0; m < shifts; m++) {
+    shiftDraws(d, m, t.cosM[m], t.sinM[m], t.xr, t.yr, t.br);
+    for (const j of p.kcIdx) {
+      const gm = p.geo[j];
+      const L = t.loaded[j];
+      gapsFromShift(t.xr, t.yr, t.br, d, gm, g, 0, L.idx);
+      kcPair(gm.arm, L, g, p.kStr, p.Tstr, p.kLife, p.Tlife, t.ord, t.brk, out);
+      if (out[0] > str) str = out[0];
+      if (out[1] > life) life = out[1];
+    }
   }
   return { str, life };
 }
@@ -1008,8 +1309,9 @@ function invalidTolerance(errors: string[], spec: ToleranceSpec, integral: boole
  * separately). Common random numbers: the builds are drawn exactly as the analysis draws them (same seed, same order of
  * draws; a clearance only adds to every gap), so the probability is monotone in the clearance, the fit is deterministic,
  * and the analysis at the fitted value reports a probability <= target. Per build the smallest clearance that fits at
- * every theta sample is found (inner holes: exact; ring: bisection with the exact translation test), then the fitted
- * value is the smallest grid point that at most target x trials builds exceed. Never above the worst-case fit.
+ * every sample of a whole input turn (the one-pitch samples for all Zp shifts, as the analysis) is found (inner holes: the
+ * closed-form minimum over a turn; ring: bisection with the exact translation test), then the fitted value is the
+ * smallest grid point that at most target x trials builds exceed. Never above the worst-case fit.
  */
 export function statisticalFitFor(inputs: GearboxInputs, spec: ToleranceSpec, opts: { trials?: number; seed?: number; nBacklash?: number } = {}): StatisticalFit {
   const target = fin(spec.bindTarget) ? spec.bindTarget : DEFAULT_BIND_TARGET;
@@ -1060,36 +1362,92 @@ function statisticalFitRaw(inputs: GearboxInputs, specIn: ToleranceSpec, trials:
   const rnd = makeRng(seed);
   const c = Math.max(0, spec.bearingClearance);
   const needRing = new Float64Array(trials), needInner = new Float64Array(trials);
-  const g = new Float64Array(Zp), gi = new Float64Array(Zw), b = new Float64Array(Zp);
+  const b = new Float64Array(Zp);
+  // a full turn: the one-pitch samples for every cyclic shift of the pin draws (as the analysis evaluates its builds)
+  const pitch = (2 * Math.PI) / Zp;
+  const cosM = new Float64Array(Zp), sinM = new Float64Array(Zp);
+  for (let m = 0; m < Zp; m++) { cosM[m] = Math.cos(pitch * m); sinM[m] = Math.sin(pitch * m); }
+  // Shift bounds: per one-pitch slot j a reference normal (the middle sample) and how far n_j and n_j . u move from it over
+  // the pitch. For shift m every sample's -gap of slot j is at most -base_i + d~ . n_ref + |d| dn + de nu_ref + |de| dnu
+  // (i = j + m, d~ = d_i turned by -m pitch), so a whole shift whose bound is below the running need is skipped.
+  const mid = Math.floor(nB / 2);
+  const rx = new Float64Array(Zp), ry = new Float64Array(Zp), ru = new Float64Array(Zp), dn = new Float64Array(Zp), du = new Float64Array(Zp);
+  for (let j = 0; j < Zp; j++) {
+    rx[j] = geo[mid].nx[j]; ry[j] = geo[mid].ny[j]; ru[j] = geo[mid].nu[j];
+    for (const gm of geo) {
+      dn[j] = Math.max(dn[j], Math.hypot(gm.nx[j] - rx[j], gm.ny[j] - ry[j]));
+      du[j] = Math.max(du[j], Math.abs(gm.nu[j] - ru[j]));
+    }
+    dn[j] += 1e-12; du[j] += 1e-12;
+  }
+  const bound = new Float64Array(Zp), shiftOrder = new Int32Array(Zp), mv = new Float64Array(nB), tq = new Float64Array(2), tp = new Float64Array(2);
+  const xr = new Float64Array(Zp), yr = new Float64Array(Zp), br = new Float64Array(Zp), gs = new Float64Array(nB * Zp), dAbs = new Float64Array(Zp);
   for (let n = 0; n < trials; n++) {
     const d = drawBuild(p, zeroC, rnd);
-    // inner holes: every gap >= 0  ->  clearance (diametral) >= 2 max(-gap0)
+    // inner holes: every gap >= 0 over a turn -> clearance (diametral) >= 2 max(-(ibase + de - |p|)) (closed form)
     let ni = 0;
-    for (const gm of geo) { innerGaps(d, gm, gi); for (let k = 0; k < Zw; k++) ni = Math.max(ni, -gi[k]); }
+    for (let k = 0; k < Zw; k++) ni = Math.max(ni, -(d.ibase[k] + d.ide - Math.sqrt(d.px[k] * d.px[k] + d.py[k] * d.py[k])));
     needInner[n] = 2 * ni;
-    // ring: smallest added gap with a translation within c_b, max over theta. Per theta the need lies in
-    // [max(0, m - c_b), m] with m = -min gap (t = 0 fits at m), so a theta whose m is below the running max is skipped.
-    const order: { j: number; m: number }[] = [];
-    for (let j = 0; j < geo.length; j++) {
-      ringGaps(d, geo[j], g);
-      let m = 0;
-      for (let i = 0; i < Zp; i++) m = Math.max(m, -g[i]);
-      order.push({ j, m });
+    // ring: smallest added gap with a translation within c_b, max over the turn. Per sample the need lies in
+    // [max(0, v - c_b), v] with v = -min gap (t = 0 fits at v), so a sample whose v is below the running need is skipped;
+    // shifts go in the order of their bounds and the largest v of a shift first.
+    for (let i = 0; i < Zp; i++) dAbs[i] = Math.sqrt(d.dx[i] * d.dx[i] + d.dy[i] * d.dy[i]);
+    const deA = Math.abs(d.de);
+    for (let m = 0; m < Zp; m++) {
+      const cm = cosM[m], sm = sinM[m];
+      let B = 0;
+      for (let j = 0; j < Zp; j++) {
+        let i = j + m;
+        if (i >= Zp) i -= Zp;
+        const x = d.dx[i], y = d.dy[i];
+        const v = -d.base[i] + ((x * cm + y * sm) * rx[j] + (y * cm - x * sm) * ry[j]) + dAbs[i] * dn[j] + d.de * ru[j] + deA * du[j];
+        if (v > B) B = v;
+      }
+      bound[m] = B;
+      let r = m - 1;
+      while (r >= 0 && bound[shiftOrder[r]] < B) { shiftOrder[r + 1] = shiftOrder[r]; r--; }
+      shiftOrder[r + 1] = m;
     }
-    order.sort((x, y) => y.m - x.m);
-    let need = 0;
-    for (const { j, m } of order) {
-      if (m <= need) break;
-      const gm = geo[j];
-      ringGaps(d, gm, g);
-      const fitsAt = (cl: number) => {
-        for (let i = 0; i < Zp; i++) b[i] = -(g[i] + cl);
-        return feasibleTranslation(gm.nx, gm.ny, b, c);
-      };
-      let lo = Math.max(need, m - c), hi = m;
-      if (fitsAt(lo)) { need = lo; continue; }
-      while (hi - lo > 1e-5) { const mid = 0.5 * (lo + hi); if (fitsAt(mid)) hi = mid; else lo = mid; }
-      need = hi;
+    let need = 0, haveT = false;
+    const eps = 1e-12 + 1e-9 * c;
+    for (let q = 0; q < Zp; q++) {
+      const m = shiftOrder[q];
+      if (bound[m] <= need) break; // every later shift is bounded lower still
+      let top = 0;
+      shiftDraws(d, m, cosM[m], sinM[m], xr, yr, br);
+      for (let s = 0; s < nB; s++) {
+        gapsFromShift(xr, yr, br, d, geo[s], gs, s * Zp);
+        let v = 0;
+        for (let i = s * Zp, e = i + Zp; i < e; i++) if (-gs[i] > v) v = -gs[i];
+        mv[s] = v;
+        if (v > mv[top]) top = s;
+      }
+      // the shift's top sample first, then the others in order
+      for (let r = 0; r < nB; r++) {
+        const s = r === 0 ? top : r <= top ? r - 1 : r;
+        const v = mv[s];
+        if (v <= need) continue;
+        const gm = geo[s], o = s * Zp;
+        // the last translation that fitted, at the running need: a cheap certificate that this sample cannot raise it
+        if (haveT) {
+          let fits = true;
+          for (let i = 0; i < Zp; i++) if (gm.nx[i] * tq[0] + gm.ny[i] * tq[1] < -(gs[o + i] + need) - eps) { fits = false; break; }
+          if (fits) continue;
+        }
+        let lo = Math.max(need, v - c), hi = v;
+        let first = true;
+        while (first || hi - lo > 1e-5) {
+          const cl = first ? lo : 0.5 * (lo + hi);
+          for (let i = 0; i < Zp; i++) b[i] = -(gs[o + i] + cl);
+          const ok = feasibleTranslation(gm.nx, gm.ny, b, c, tp);
+          if (ok) { tq[0] = tp[0]; tq[1] = tp[1]; haveT = true; }
+          if (first) {
+            first = false;
+            if (ok) { hi = lo; break; }
+          } else if (ok) hi = cl; else lo = cl;
+        }
+        need = hi;
+      }
     }
     needRing[n] = need;
   }
@@ -1181,14 +1539,16 @@ function* toleranceGen(inputs: GearboxInputs, opts: ToleranceOptions = {}): Gene
   const p: Prepared = {
     inputs, spec, integral, gap0, Zp, Zw, Rw: gd.Rw, share, geo: backlashGeo, kcIdx: [], maxNU,
     kStr: kStrength.k, kLife: kLife.k, Tstr: 1000 * inputs.Tdes * share, Tlife: 1000 * inputs.Treq * share,
+    // the full-turn tables of the random builds (the shifts, the inner pins at theta + m pitch, the loaded slots per sample)
+    turn: fullTurnOf(Zp, Zw, Rp, inputs.e, inputs.rr, nB, geo),
   };
   // Kc uses the full geo list (it may hold extra samples)
   const pk: Prepared = { ...p, geo, kcIdx };
 
-  // design and worst case
+  // design and worst case: the same at every pin, so one pitch is the whole turn
   const desBuild = fixedBuild(p, spec, 'design');
   const des = backlashOf(p, desBuild);
-  const desKc = kcOf(pk, desBuild);
+  const desKc = kcOf(pk, desBuild, 1);
   const worst = worstOf(p, spec);
 
   // Monte Carlo
@@ -1204,12 +1564,13 @@ function* toleranceGen(inputs: GearboxInputs, opts: ToleranceOptions = {}): Gene
   let slice = now();
   for (let n = 0; n < trials; n++) {
     const d = drawBuild(p, spec, rnd);
-    const b = backlashOf(p, d);
+    // a full turn: every alignment of the build's pin and hole errors with the geometry
+    const b = randomBuildEval(p, d);
     if (b.ringInterf) ringBind++;
     if (b.innerInterf) innerBind++;
     // a build that binds anywhere does not turn (or only with preload): it is counted, but its backlash and Kc are not
     if (!b.ringInterf && !b.innerInterf) {
-      const k = kcOf(pk, d);
+      const k = kcOf(pk, d, Zp);
       bl[free] = b.total; ks[free] = k.str; kl[free] = k.life;
       free++;
     }
@@ -1255,7 +1616,7 @@ function* toleranceGen(inputs: GearboxInputs, opts: ToleranceOptions = {}): Gene
         const q: Prepared = { ...pk, spec: s1 };
         const arr = new Float64Array(sTrials);
         for (let n = 0; n < sTrials; n++) {
-          arr[n] = kcOf(q, drawBuild(q, s1, r2)).str;
+          arr[n] = kcOf(q, drawBuild(q, s1, r2), Zp).str;
           done++;
           if (now() - slice > SLICE_MS) { slice = now(); yield { fraction: Math.min(1, done / totalWork), phase: 'sensitivity' }; }
         }

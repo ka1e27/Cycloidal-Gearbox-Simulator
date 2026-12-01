@@ -133,3 +133,44 @@ describe('audit: localStorage that misbehaves', () => {
     expect(STORAGE_KEY).toBe('cgd.session.v1');
   });
 });
+
+// ---------------------------------------------------------------------------
+// Review fix: joint ids that are Object.prototype names, or collide with the UI's own ids
+// ---------------------------------------------------------------------------
+import { createElement as h } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { StoreProvider } from '../store';
+import { Rail } from '../workbench/Rail';
+import { Inspector } from '../workbench/Inspector';
+import { EAGER_BODIES } from '../workbench/eager';
+
+describe('audit: hostile joint ids in an imported file', () => {
+  const file = (ids: string[]) => JSON.stringify({
+    app: 'cycloidal-gearbox-designer', version: 2,
+    arm: { joints: ids.map((id, i) => ({ id, name: `n${i}`, motion: i === 0 ? 'yaw' : 'pitch', drive: 'cycloidal' })), payload_g: 250, SF: 1.5, TdesFloor: 1 },
+    gearboxes: Object.fromEntries(ids.map((id) => [id, { D: 80 }])),
+  });
+  for (const bad of ['constructor', 'toString', 'hasOwnProperty', '__proto__', 'arm', 'custom', 'a"b\\\\c']) {
+    it(`id ${JSON.stringify(bad)}: every joint has its own state and every screen of it renders`, () => {
+      const out = importSession(file(['J1', bad, 'J3']), cur);
+      expect(out.ok).toBe(true);
+      if (!out.ok) return;
+      const s = out.session;
+      engineCopes(s);
+      const ids = s.arm.joints.map((j) => j.id);
+      expect(new Set(ids).size).toBe(ids.length);
+      expect(ids).not.toContain('arm');
+      expect(ids).not.toContain('custom');
+      for (const id of ids) {
+        expect(Object.prototype.hasOwnProperty.call(s.gearboxes, id), id).toBe(true);
+        expect(Object.prototype.hasOwnProperty.call(s.advisorLocks, id), id).toBe(true);
+      }
+      g.window = { localStorage: { getItem: (k: string) => (k === 'cgd.session.v1' ? JSON.stringify(s) : null), setItem: () => {}, removeItem: () => {} } };
+      expect(() => renderToStaticMarkup(h(StoreProvider, null, h(Rail)))).not.toThrow();
+      for (const id of ids) {
+        expect(() => renderToStaticMarkup(h(StoreProvider, null, h(Inspector, { bodies: EAGER_BODIES, sel: id, forceOpen: true }))), id).not.toThrow();
+      }
+      expect(({} as Record<string, unknown>).D).toBeUndefined();
+    });
+  }
+});

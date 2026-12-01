@@ -149,15 +149,30 @@ export function jointLabel(j: { name?: string }, i: number): string {
   return n ? `${jointPos(i)} ${n}` : jointPos(i);
 }
 
-/** Next unused id: "J" + (largest number in use + 1). Ids of removed joints are never reused while any larger id exists. */
+/** Largest number in a joint id ("J999"). */
+export const MAX_JOINT_ID_NUMBER = 999;
+/**
+ * The joint ids the app generates, and the only ones normalizeArmInputs keeps: "J" and a number 1 to 999 without a
+ * leading zero. Anything else in an import ("__proto__", "constructor", "arm", "custom", quotes, backslashes, ...) gets a
+ * fresh id, so an id is always safe as an object key, in the DOM and in a CSS selector.
+ */
+export const JOINT_ID_PATTERN = /^J[1-9]\d{0,2}$/;
+/** True for a usable joint id (JOINT_ID_PATTERN). */
+export const isJointId = (x: unknown): x is string => typeof x === 'string' && JOINT_ID_PATTERN.test(x);
+
+/**
+ * Next unused id: "J" + (largest number in use + 1). Ids of removed joints are never reused while any larger id exists,
+ * except at the J999 cap, where the smallest free number is taken (so a generated id always matches JOINT_ID_PATTERN).
+ */
 export function nextJointId(joints: readonly { id: string }[]): string {
   let max = 0;
   for (const j of joints) {
-    const m = /^J(\d+)$/.exec(j.id);
+    const m = typeof j?.id === 'string' ? /^J(\d+)$/.exec(j.id) : null;
     if (m) max = Math.max(max, Number(m[1]));
   }
   let n = Math.max(max + 1, joints.length + 1);
-  while (joints.some((j) => j.id === `J${n}`)) n++;
+  if (n > MAX_JOINT_ID_NUMBER) n = 1;
+  while (joints.some((j) => j?.id === `J${n}`)) n++;
   return `J${n}`;
 }
 
@@ -180,13 +195,39 @@ export function makeJoint(existing: readonly { id: string }[], motion: MotionTyp
 
 /** Index of the first pitch joint, or -1. Everything from there on is horizontal in the worst-case pose. */
 export function firstPitchIndex(joints: readonly { motion: MotionType }[]): number {
-  return joints.findIndex((j) => j.motion === 'pitch');
+  return joints.findIndex((j) => j?.motion === 'pitch');
+}
+
+/** True when a pitch joint sits upstream of joint i (it can tilt joint i's axis). */
+export function hasPitchUpstream(joints: readonly { motion: MotionType }[], i: number): boolean {
+  for (let k = 0; k < i && k < joints.length; k++) if (joints[k]?.motion === 'pitch') return true;
+  return false;
 }
 
 /** True for a yaw that has a pitch joint upstream: its axis may be tilted horizontal, so gravity counts like a pitch. */
 export function isTiltedYaw(joints: readonly { motion: MotionType }[], i: number): boolean {
-  if (joints[i]?.motion !== 'yaw') return false;
-  for (let k = 0; k < i; k++) if (joints[k].motion === 'pitch') return true;
+  return joints[i]?.motion === 'yaw' && hasPitchUpstream(joints, i);
+}
+
+/**
+ * True for a roll with no pitch joint upstream: its link is part of the vertical base column, so its axis is vertical in
+ * every pose and it behaves like a base yaw (no gravity torque; axial thrust and overturning moment on its bearing).
+ */
+export function isVerticalRoll(joints: readonly { motion: MotionType }[], i: number): boolean {
+  return joints[i]?.motion === 'roll' && !hasPitchUpstream(joints, i);
+}
+
+/**
+ * True for a pitch joint whose axis an upstream joint can turn vertical: a roll after the first pitch (axis along a
+ * horizontal link) or a tilted yaw. Its gravity torque is unchanged (straight out is still the worst case), but its output
+ * bearing can then see the yaw loads: the outboard weight as axial thrust and the reach moment as an overturning moment.
+ */
+export function isTiltedPitch(joints: readonly { motion: MotionType }[], i: number): boolean {
+  if (joints[i]?.motion !== 'pitch') return false;
+  for (let k = 0; k < i; k++) {
+    const m = joints[k]?.motion;
+    if ((m === 'roll' || m === 'yaw') && hasPitchUpstream(joints, k)) return true;
+  }
   return false;
 }
 
@@ -222,23 +263,36 @@ export interface ArmJointLoad {
   outboardWeight_N: number;
   /**
    * Output-bearing loads of the joint (what its own output bearing / housing must carry, information only; 0 for a servo).
-   * Radial: load perpendicular to the joint axis. Pitch and roll carry the outboard weight; a yaw carries none, unless
-   * a pitch joint upstream can tilt its axis horizontal (then the worst case, the outboard weight, is counted).
+   * Radial: load perpendicular to the joint axis. Pitch and roll carry the outboard weight; a yaw (and a roll in the base
+   * column) carries none, unless a pitch joint upstream can tilt its axis horizontal (then the worst case, the outboard
+   * weight, is counted).
    */
   bearingRadial_N: number;
-  /** Axial (thrust) load along the joint axis. A yaw: the outboard weight acts along its vertical axis. */
+  /**
+   * Axial (thrust) load along the joint axis. A vertical axis (yaw, roll in the base column): the outboard weight. A pitch
+   * whose axis an upstream roll or tilted yaw can turn vertical (`tiltedPitch`): the outboard weight too (worst case).
+   */
   bearingAxial_N: number;
   /**
    * Tilting (overturning) moment on the output bearing, N*m, a different thing from the gravity torque
    * about the axis (TstaticModel), which goes through the gearbox.
-   *  yaw: g * sum(m * horizontal reach from the axis) (the larger of that and radial x link offset if the axis can tilt).
-   *  pitch: radial load x link offset from the bearing along the axis.
+   *  yaw, roll in the base column: g * sum(m * horizontal reach from the axis) (the larger of that and radial x link
+   *    offset if the axis can tilt).
+   *  pitch: radial load x link offset from the bearing along the axis; for a `tiltedPitch` the larger of that and the
+   *    reach moment g * sum(m * x) (its axis can be turned vertical).
    *  roll: g * sum(m * axial distance along the roll axis from the bearing), arm straight out (worse than bent).
    *  servo: 0.
    */
   bearingTiltMoment_Nm: number;
   /** True for a yaw whose gravity torque is counted like a pitch (an upstream pitch can tilt its axis). */
   tiltedYaw: boolean;
+  /**
+   * True when the joint axis is vertical in every pose: a yaw with no pitch upstream, or a roll in the base column
+   * (no pitch upstream). Gravity torque 0; the bearing takes the outboard weight as axial thrust.
+   */
+  verticalAxis: boolean;
+  /** True for a pitch whose axis an upstream roll or tilted yaw can turn vertical (bearing gets the yaw worst case too). */
+  tiltedPitch: boolean;
   /** A modelling note for this joint, or null */
   note: string | null;
 }
@@ -332,7 +386,8 @@ function emptyJoint(j: Partial<ArmJoint> | undefined, i: number): ArmJointLoad {
     drive: DRIVE_TYPES.includes(j?.drive as DriveType) ? (j!.drive as DriveType) : 'cycloidal',
     TstaticModel: 0, TdynModel: 0, TreqModel: 0, inertia: 0, Treq: 0, Tdes: 0,
     treqOverridden: false, tdesOverridden: false, outboardWeight_N: 0,
-    bearingRadial_N: 0, bearingAxial_N: 0, bearingTiltMoment_Nm: 0, tiltedYaw: false, note: null,
+    bearingRadial_N: 0, bearingAxial_N: 0, bearingTiltMoment_Nm: 0, tiltedYaw: false, verticalAxis: false, tiltedPitch: false,
+    note: null,
   };
 }
 
@@ -389,9 +444,10 @@ export function computeArm(a: ArmInputs): ArmResult {
     const servo = jn.drive === 'servo';
     const label = jointLabel(jn, j);
 
-    if (jn.motion === 'roll') {
+    if (jn.motion === 'roll' && !isVerticalRoll(js, j)) {
       // Roll: everything between this joint and the next downstream non-roll joint k sits on the axis (lever 0,
       // including joint k's own mass). Everything beyond k is bent 90 degrees at k: its lever is the distance from k.
+      // (A roll with no pitch upstream turns the vertical base column; it takes the yaw branch below.)
       const k = nextNonRoll(js, j);
       if (k < 0) {
         o.TstaticModel = 0;
@@ -413,7 +469,8 @@ export function computeArm(a: ArmInputs): ArmResult {
       const bent = G * sum(out, (e) => e.m * ((k >= 0 && e.order > 2 * k ? sJ[k] : e.s) - sJ[j]));
       o.bearingTiltMoment_Nm = Math.max(straight, bent);
     } else {
-      // Pitch, and yaw. Horizontal lever from this joint's axis (arm straight out).
+      // Pitch, yaw, and a roll in the base column (vertical axis, like a base yaw). Horizontal lever from this joint's
+      // axis (arm straight out).
       const moment = G * sum(out, (e) => e.m * (e.x - xJ[j]));
       const inertia = sum(out, (e) => {
         const d = e.x - xJ[j];
@@ -424,8 +481,21 @@ export function computeArm(a: ArmInputs): ArmResult {
         o.TstaticModel = moment;
         o.bearingRadial_N = o.outboardWeight_N;
         o.bearingTiltMoment_Nm = o.bearingRadial_N * offset;
+        o.tiltedPitch = isTiltedPitch(js, j);
+        if (o.tiltedPitch) {
+          // an upstream roll or tilted yaw can turn this axis vertical: the bearing then carries the outboard weight as
+          // thrust and the reach moment as an overturning moment (the mirror of a tilted yaw; the gravity torque is unchanged)
+          o.bearingAxial_N = o.outboardWeight_N;
+          o.bearingTiltMoment_Nm = Math.max(o.bearingTiltMoment_Nm, moment);
+          if (!servo) {
+            o.note = `${label}: a roll or yaw upstream can turn this pitch axis vertical, so its output bearing also gets the outboard weight as axial thrust and the reach moment as overturning moment (worst case).`;
+            notes.push(o.note);
+          }
+        }
       } else {
+        // a yaw, or a roll in the base column
         o.tiltedYaw = isTiltedYaw(js, j);
+        o.verticalAxis = !o.tiltedYaw;
         o.TstaticModel = o.tiltedYaw ? moment : 0;
         o.bearingAxial_N = o.outboardWeight_N;
         o.bearingTiltMoment_Nm = moment;
@@ -433,6 +503,9 @@ export function computeArm(a: ArmInputs): ArmResult {
           o.bearingRadial_N = o.outboardWeight_N;
           o.bearingTiltMoment_Nm = Math.max(moment, o.outboardWeight_N * offset);
           o.note = `${label}: a pitch joint upstream can tilt this yaw axis horizontal, so its gravity torque is counted like a pitch joint (worst case).`;
+          notes.push(o.note);
+        } else if (jn.motion === 'roll') {
+          o.note = `${label}: no pitch joint upstream, so this roll turns the vertical base column: its axis is vertical, so it carries no gravity torque (like a base yaw).`;
           notes.push(o.note);
         }
       }
@@ -488,7 +561,11 @@ export interface LegacyArmInputs {
   override: [ArmOverride, ArmOverride, ArmOverride, ArmOverride, ArmOverride];
 }
 
-/** Convert the old fixed-format arm to the joint list. The default arm comes back as defaultArmInputs(). */
+/**
+ * Convert the old fixed-format arm to the joint list. The old default comes back as defaultArmInputs() except for the base
+ * column, which keeps its stored 100 mm (the new default is 0 mm, the shoulder sitting on the turntable; no torque or
+ * bearing load depends on the column length).
+ */
 export function armFromLegacy(old: LegacyArmInputs): ArmInputs {
   const d = defaultArmInputs();
   const joints = d.joints.map((j, i): ArmJoint => ({
@@ -560,15 +637,28 @@ export function normalizeArmInputs(partial: unknown): ArmInputs {
 
   let joints: ArmJoint[] = d.joints;
   if (Array.isArray(p.joints) && p.joints.length > 0) {
+    const raws = (p.joints as unknown[]).slice(0, MAX_JOINTS);
+    const rec = (raw: unknown) => (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
+    // Ids: every usable id (JOINT_ID_PATTERN) stays on its joint, the first time it appears (the gearbox, advisor state and
+    // toggles are keyed by it); missing, repeated or foreign ids get fresh ones that collide with none of the kept ids.
     const used = new Set<string>();
-    joints = p.joints.slice(0, MAX_JOINTS).map((raw, i): ArmJoint => {
-      const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+    const ids: (string | null)[] = raws.map((raw) => {
+      const id = rec(raw).id;
+      if (isJointId(id) && !used.has(id)) { used.add(id); return id; }
+      return null;
+    });
+    for (let i = 0; i < ids.length; i++) {
+      if (ids[i] != null) continue;
+      const id = nextJointId([...used].map((x) => ({ id: x })));
+      used.add(id);
+      ids[i] = id;
+    }
+    joints = raws.map((raw, i): ArmJoint => {
+      const r = rec(raw);
       const base = d.joints[Math.min(i, d.joints.length - 1)];
       const motion = MOTION_TYPES.includes(r.motion as MotionType) ? (r.motion as MotionType) : base.motion;
       const drive = DRIVE_TYPES.includes(r.drive as DriveType) ? (r.drive as DriveType) : base.drive;
-      let id = typeof r.id === 'string' && r.id.trim() ? r.id.trim().slice(0, 24) : '';
-      if (!id || id === RESERVED_JOINT_ID || used.has(id)) id = nextJointId([...used].map((x) => ({ id: x })));
-      used.add(id);
+      const id = ids[i] as string;
       const o = (r.override && typeof r.override === 'object' ? r.override : {}) as Record<string, unknown>;
       const dflt = NEW_JOINT[motion];
       const motor = normalizeMotor(r.motor);

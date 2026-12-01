@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  applySolverSolution, checkGearbox, defaultGearboxInputs, PRESETS, solveMinimumSize, solveMinimumSizeAsync,
+  applySolverSolution, checkGearbox, clearToleranceKc, defaultGearboxInputs, materialProps, PRESETS, setToleranceKc,
+  solveMinimumSize, solveMinimumSizeAsync,
 } from '../index';
 import type { GearboxInputs } from '../index';
 
@@ -91,6 +92,73 @@ describe('solver behaviour', () => {
     const c = await solveMinimumSizeAsync(inp, {}, { shouldCancel: () => true, onProgress: () => {} });
     // A very fast machine may finish before the first slice; otherwise it is cancelled.
     expect(c.cancelled || c.valid).toBe(true);
+  });
+
+  it('integral ring: the answer and the floor are machinable (the tool fits between the teeth)', () => {
+    for (const id of ['J3', 'J4'] as const) {
+      for (const [rr, toolRadius] of [[2.5, 1.5], [4, 2.5], [5, 3]] as const) {
+        const g: GearboxInputs = {
+          ...joint(id, 1), rr,
+          outerPin: { ...PRESETS[id].outerPin, construction: 'integral', housingMaterial: materialProps('al-6061'), toolRadius, rootClearance: 0.3 },
+        };
+        const s = solveMinimumSize(g);
+        expect(s.valid).toBe(true);
+        const name = `${id} rr ${rr} tool ${toolRadius}`;
+        if (s.minD != null) {
+          const r = checkGearbox(applySolverSolution(g, s.minD, s.bestE!));
+          expect(r.valid, `${name}: ${r.errors[0]}`).toBe(true);
+          expect(r.contactScore, name).toBeLessThanOrEqual(1 + 1e-9);
+        }
+        expect(s.floorD, name).not.toBeNull();
+        const f = checkGearbox(applySolverSolution(g, s.floorD!, (s.floorK1! * s.floorD!) / 2 / g.Zp));
+        expect(f.valid, `${name} floor: ${f.errors[0]}`).toBe(true);
+        // one mm smaller has no machinable K1 on the grid
+        const below = solveMinimumSize(g, { Dmin: s.floorD! - 1, Dmax: s.floorD! - 1 });
+        expect(below.floorD, name).toBeNull();
+      }
+    }
+  });
+
+  it('outer pins that overlap are not a design (high Zp)', () => {
+    for (const Zp of [30, 36, 40]) {
+      const g: GearboxInputs = { ...joint('J4', 1), Zp };
+      const s = solveMinimumSize(g);
+      for (const D of [s.floorD, s.minD]) {
+        if (D == null) continue;
+        expect(D * Math.sin(Math.PI / Zp) - 2 * g.rr, `Zp ${Zp} D ${D}`).toBeGreaterThanOrEqual(0);
+      }
+      expect(s.floorD).not.toBeNull();
+      const prev = s.floorD! - 1;
+      if (prev >= 30) expect(solveMinimumSize(g, { Dmin: prev, Dmax: prev }).floorD).toBeNull();
+    }
+  });
+
+  it('"use tolerance Kc": the sweep uses the factors the checks use (cached or sent with the job)', () => {
+    clearToleranceKc();
+    const g: GearboxInputs = { ...joint('J3', 1), useToleranceKc: true };
+    const typed = solveMinimumSize({ ...g, useToleranceKc: false });
+    // nothing cached yet: the typed factors (the checks show "pending" and use them too)
+    expect(solveMinimumSize(g).minD).toBe(typed.minD);
+    setToleranceKc(g, { Kc: 1.2, KcLife: 1.05 });
+    expect(checkGearbox(g).kc.source).toBe('tolerance');
+    const asTyped = solveMinimumSize({ ...g, useToleranceKc: false, Kc: 1.2, KcLife: 1.05 });
+    const s = solveMinimumSize(g);
+    expect(s.minD).toBe(asTyped.minD);
+    expect(s.minD!).toBeLessThan(typed.minD!);
+    clearToleranceKc();
+    // an explicit value (the worker job) wins over the empty cache
+    expect(solveMinimumSize(g, { toleranceKc: { Kc: 1.2, KcLife: 1.05 } }).minD).toBe(asTyped.minD);
+  });
+
+  it('an inner standoff wider than 2 rw: the solver runs and skips every e where it cannot fit its hole (dh = 2 rw + 2 e)', () => {
+    // 6 mm standoff on rw 2.5: it fits only where 2 e > 1, i.e. e > 0.5 (the solver's validation probe uses e = 0.5)
+    const g: GearboxInputs = { ...joint('J3', 1), innerPin: { ...joint('J3', 1).innerPin, construction: 'standoff', od: 6, bore: 3.24 } };
+    const s = solveMinimumSize(g);
+    expect(s.valid).toBe(true);
+    expect(s.minD).not.toBeNull();
+    const applied = applySolverSolution(g, s.minD!, s.bestE!);
+    expect(applied.e).toBeGreaterThan(0.5);
+    expect(checkGearbox(applied).valid).toBe(true);
   });
 
   it('never throws on bad input', () => {

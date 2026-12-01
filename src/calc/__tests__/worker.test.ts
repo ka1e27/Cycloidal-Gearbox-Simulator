@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CalcClient, PRESETS, adviseDesign, solveMinimumSize } from '../index';
+import { CalcClient, PRESETS, adviseDesign, clearToleranceKc, setToleranceKc, solveMinimumSize } from '../index';
 import type { AdvisorProgress, GearboxInputs, SolverProgress, WorkerLike, WorkerRequest, WorkerResponse } from '../index';
 import { createWorkerHandler } from '../workerCore';
 
@@ -82,15 +82,93 @@ describe('CalcClient with a (fake) worker', () => {
     expect(rb.minD).toBe(45);
   });
 
-  it('a crashing worker resolves pending jobs with errors instead of hanging', async () => {
-    const w = fakeWorker();
-    w.postMessage = () => { /* swallow: never answers */ };
-    const client = new CalcClient(() => w);
+  it('a worker that crashes after it started resolves pending jobs with errors instead of hanging, and is recreated', async () => {
+    let made = 0;
+    let first!: WorkerLike;
+    const client = new CalcClient(() => {
+      made++;
+      const w = fakeWorker();
+      if (made === 1) { w.postMessage = () => { /* swallow: never answers */ }; first = w; }
+      return w;
+    });
     const job = client.solve(PRESETS.J3);
-    w.onerror?.({});
+    first.onmessage?.({ data: { type: 'ready' } }); // the module loaded: it started
+    first.onerror?.({});
     const res = await job.promise;
     expect(res.valid).toBe(false);
     expect(res.errors.join(' ')).toMatch(/crashed/);
+    // the next job gets a new worker
+    const again = await client.solve(PRESETS.J4).promise;
+    expect(again.minD).toBe(45);
+    expect(made).toBe(2);
+    expect(client.usingWorker).toBe(true);
+  });
+
+  it('a worker that never started (an error before any message): its jobs and all later ones run on the main thread', async () => {
+    let made = 0;
+    const dead = (): WorkerLike => {
+      made++;
+      const w: WorkerLike = {
+        onmessage: null, onerror: null,
+        postMessage() { /* a script that cannot load never answers */ },
+        terminate() {},
+      };
+      setTimeout(() => w.onerror?.({}), 0);
+      return w;
+    };
+    const client = new CalcClient(dead);
+    const prog: SolverProgress[] = [];
+    const a = client.solve(PRESETS.J4, {}, (p) => prog.push(p));
+    const b = client.advise(PRESETS.J3);
+    const [ra, rb] = await Promise.all([a.promise, b.promise]);
+    expect(ra.valid).toBe(true);
+    expect(strip(ra)).toEqual(strip(solveMinimumSize(PRESETS.J4)));
+    expect(strip(rb)).toEqual(strip(adviseDesign(PRESETS.J3)));
+    expect(made).toBe(1);
+    expect(client.usingWorker).toBe(false);
+    // later jobs run on the main thread too (no new worker) and can still be cancelled
+    const c = client.advise(PRESETS.J2, { ratioVary: true });
+    c.cancel();
+    expect((await c.promise).cancelled).toBe(true);
+    expect((await client.solve(PRESETS.J4).promise).minD).toBe(45);
+    expect(made).toBe(1);
+  });
+
+  it('a job moved to the main thread can be cancelled', async () => {
+    let w!: WorkerLike;
+    const client = new CalcClient(() => {
+      w = { onmessage: null, onerror: null, postMessage() {}, terminate() {} };
+      return w;
+    });
+    const job = client.advise(PRESETS.J2, { ratioVary: true });
+    w.onerror?.({}); // never started: the job now runs on the main thread
+    job.cancel();
+    const res = await job.promise;
+    expect(res.cancelled).toBe(true);
+  });
+
+  it('solve sends the cached tolerance Kc when "use tolerance Kc" is on, and the result uses it', async () => {
+    clearToleranceKc();
+    const w = fakeWorker();
+    const client = new CalcClient(() => w);
+    const inp: GearboxInputs = { ...PRESETS.J3, discs: 1, useToleranceKc: true };
+    setToleranceKc(inp, { Kc: 1.2, KcLife: 1.05 });
+    const res = await client.solve(inp).promise;
+    const sent = w.sent.find((m) => m.type === 'solve');
+    expect(sent && sent.type === 'solve' && sent.options?.toleranceKc).toEqual({ Kc: 1.2, KcLife: 1.05 });
+    const typed = solveMinimumSize({ ...inp, useToleranceKc: false, Kc: 1.2, KcLife: 1.05 });
+    expect(res.minD).toBe(typed.minD);
+    expect(res.minD).toBeLessThan(solveMinimumSize({ ...inp, useToleranceKc: false }).minD!);
+    clearToleranceKc();
+  });
+
+  it('a cancel that arrives after its job finished does not stick to the id', async () => {
+    const out: WorkerResponse[] = [];
+    const handle = createWorkerHandler({ post: (m) => out.push(m) });
+    await handle({ type: 'cancel', id: 11 });
+    await handle({ type: 'solve', id: 11, inputs: PRESETS.J4 });
+    const r = out.find((m) => m.type === 'result');
+    expect(r && r.type === 'result' && r.kind === 'solve' && !r.result.cancelled && r.result.minD).toBe(45);
   });
 
   it('bad input comes back as a result with errors, not a rejection', async () => {

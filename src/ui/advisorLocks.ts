@@ -16,6 +16,7 @@ import {
   type BearingLock,
   type GearboxInputs,
   type InnerPinLock,
+  type OuterPinFamily,
   type OuterPinLock,
 } from '../calc';
 
@@ -73,23 +74,55 @@ export function defaultLockState(): AdvisorLockState {
 
 const near = (a: number, b: number) => Math.abs(a - b) < 1e-6;
 
+/** The outer pin catalog a construction uses (bolt + bushing, solid pins and an integral ring: OUTER_PIN_OPTIONS). */
+export function outerFamilyOf(construction: GearboxInputs['outerPin']['construction']): OuterPinFamily {
+  return construction === 'shoulderBolt' ? 'shoulder' : construction === 'standoff' ? 'standoff' : 'pin';
+}
+
+/** OD and bolt shank of a catalog entry, or null for an index outside that catalog. */
+function catalogEntry(family: OuterPinFamily, index: number): { od: number; shank: number } | null {
+  if (family === 'shoulder') { const s = SHOULDER_BOLT_OPTIONS[index]; return s ? { od: s.dia, shank: s.dia } : null; }
+  if (family === 'standoff') { const s = OUTER_STANDOFF_OPTIONS[index]; return s ? { od: s.od, shank: s.od } : null; }
+  const p = OUTER_PIN_OPTIONS[index];
+  return p ? { od: p.od, shank: p.shank } : null;
+}
+
 /** The lock value equal to what the Gearbox page currently has for the outer pin. */
 export function outerPinFromInputs(g: GearboxInputs): OuterPinLock {
   const od = 2 * g.rr;
   if (g.outerPin.construction === 'shoulderBolt') {
     // index into SHOULDER_BOLT_OPTIONS
     const j = SHOULDER_BOLT_OPTIONS.findIndex((p) => Math.abs(p.dia - od) < 2e-3);
-    return j >= 0 ? { kind: 'catalog', index: j } : { kind: 'custom', od, shank: od };
+    return j >= 0 ? { kind: 'catalog', index: j, family: 'shoulder' } : { kind: 'custom', od, shank: od };
   }
   if (g.outerPin.construction === 'standoff') {
     // index into OUTER_STANDOFF_OPTIONS (the stored id tells two threads of one OD apart)
     const so = outerStandoffFor(g.rr, g.outerPin.standoffId);
     const j = so ? OUTER_STANDOFF_OPTIONS.indexOf(so) : -1;
-    return j >= 0 ? { kind: 'catalog', index: j } : { kind: 'custom', od, shank: od };
+    return j >= 0 ? { kind: 'catalog', index: j, family: 'standoff' } : { kind: 'custom', od, shank: od };
   }
   const bolt = g.outerPin.construction === 'boltBushing';
   const i = OUTER_PIN_OPTIONS.findIndex((p) => near(p.od, od) && (!bolt || near(p.shank, g.outerPin.shankDia)));
-  return i >= 0 ? { kind: 'catalog', index: i } : { kind: 'custom', od, shank: g.outerPin.shankDia };
+  return i >= 0 ? { kind: 'catalog', index: i, family: 'pin' } : { kind: 'custom', od, shank: g.outerPin.shankDia };
+}
+
+/**
+ * A stored outer pin lock in the terms of the current construction. A catalog index means an entry of the catalog of the
+ * construction, so a lock taken from another catalog (the construction changed after it was locked: `family` differs)
+ * keeps its size instead: the entry of the same OD in the current catalog, else a custom lock of that OD. A lock without
+ * `family` (older sessions, or picked from the current list) is read in the current catalog, as before.
+ */
+export function outerPinLockFor(v: OuterPinLock, g: GearboxInputs): OuterPinLock {
+  if (v.kind !== 'catalog' || !v.family) return v;
+  const fam = outerFamilyOf(g.outerPin.construction);
+  if (v.family === fam) return v;
+  const old = catalogEntry(v.family, v.index);
+  if (!old) return { kind: 'catalog', index: v.index };
+  let j: number;
+  if (fam === 'shoulder') j = SHOULDER_BOLT_OPTIONS.findIndex((p) => Math.abs(p.dia - old.od) < 2e-3);
+  else if (fam === 'standoff') { const so = outerStandoffFor(old.od / 2); j = so ? OUTER_STANDOFF_OPTIONS.indexOf(so) : -1; }
+  else j = OUTER_PIN_OPTIONS.findIndex((p) => Math.abs(p.od - old.od) < 2e-3);
+  return j >= 0 ? { kind: 'catalog', index: j, family: fam } : { kind: 'custom', od: old.od, shank: old.shank };
 }
 
 export function innerPinFromInputs(g: GearboxInputs): InnerPinLock {
@@ -118,7 +151,7 @@ export function resolveLockValues(s: AdvisorLockState, g: GearboxInputs): Resolv
     Zp: v.Zp ?? g.Zp,
     D: v.D ?? g.D,
     e: v.e ?? g.e,
-    outerPin: v.outerPin ?? outerPinFromInputs(g),
+    outerPin: v.outerPin ? outerPinLockFor(v.outerPin, g) : outerPinFromInputs(g),
     innerPin: v.innerPin ?? innerPinFromInputs(g),
     Zw: v.Zw ?? g.Zw,
     L: v.L ?? g.L,
@@ -249,7 +282,12 @@ const idx = (x: unknown, n: number): number | null => (typeof x === 'number' && 
 function normOuter(x: unknown): OuterPinLock | null {
   if (!isObj(x)) return null;
   // the index points into OUTER_PIN_OPTIONS, SHOULDER_BOLT_OPTIONS (shoulder bolts) or OUTER_STANDOFF_OPTIONS (standoffs); the advisor checks the range per construction
-  if (x.kind === 'catalog') { const i = idx(x.index, Math.max(OUTER_PIN_OPTIONS.length, SHOULDER_BOLT_OPTIONS.length, OUTER_STANDOFF_OPTIONS.length)); return i === null ? null : { kind: 'catalog', index: i }; }
+  if (x.kind === 'catalog') {
+    const i = idx(x.index, Math.max(OUTER_PIN_OPTIONS.length, SHOULDER_BOLT_OPTIONS.length, OUTER_STANDOFF_OPTIONS.length));
+    if (i === null) return null;
+    const family = x.family === 'pin' || x.family === 'shoulder' || x.family === 'standoff' ? x.family : undefined;
+    return family ? { kind: 'catalog', index: i, family } : { kind: 'catalog', index: i };
+  }
   if (x.kind === 'custom') {
     const od = num(x.od), shank = num(x.shank);
     return od === null ? null : { kind: 'custom', od, shank: shank ?? od * 0.6 };

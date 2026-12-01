@@ -249,10 +249,12 @@ describe('sessions saved before the configurable arm load without loss', () => {
     base.advisorLocks.GHOST = defaultLockState();
     base.selected = 'GHOST';
     const s = normalizeSession(base);
-    expect(slotsOf(s)).toEqual(['J1', 'J2', 'J3', 'J4', 'X9', 'custom']);
+    // the arm normalizer may give an id outside the J<n> pattern a fresh one; either way the joint gets its gearbox
+    const added = s.arm.joints[s.arm.joints.length - 1].id;
+    expect(slotsOf(s)).toEqual(['J1', 'J2', 'J3', 'J4', added, 'custom']);
     expect(s.gearboxes.GHOST).toBeUndefined();
     expect(s.advisorLocks.GHOST).toBeUndefined();
-    expect(s.gearboxes.X9).toBeDefined();
+    expect(s.gearboxes[added]).toBeDefined();
     expect(s.selected).toBe('J2');
   });
 });
@@ -410,4 +412,39 @@ describe('the arm drawing for chains of 1 to 8 joints', () => {
       });
     }
   }
+});
+
+// ---------------------------------------------------------------------------
+// Review fix: per-joint updates that arrive after the joint was removed (an Undo toast, a background fit, a stale closure)
+// ---------------------------------------------------------------------------
+import { sessionReducer } from '../store';
+import { gearboxOf, ownGet } from '../session';
+
+describe('late per-joint updates for a removed joint are ignored', () => {
+  it('gearbox, locks and toggle actions for a joint that is gone change nothing, so a later joint never inherits them', () => {
+    let s = edit(defaultSession(), (a) => addJoint(a, 'pitch'));
+    const id = s.arm.joints[s.arm.joints.length - 1].id;
+    s = edit(s, (a) => removeJoint(a, id));
+    expect(sessionReducer(s, { type: 'gearbox', slot: id, fn: (x) => ({ ...x, D: 123 }) })).toBe(s);
+    expect(sessionReducer(s, { type: 'locks', slot: id, fn: (l) => ({ ...l, limitOn: true }) })).toBe(s);
+    expect(sessionReducer(s, { type: 'useArm', joint: id, value: false })).toBe(s);
+    // the next added joint (the id may be reused) starts from its closest preset
+    const t = edit(s, (a) => addJoint(a, 'roll'));
+    const again = t.arm.joints[t.arm.joints.length - 1].id;
+    expect(ownGet(t.gearboxes, again)?.D).not.toBe(123);
+    expect(ownGet(t.advisorLocks, again)?.limitOn).toBe(false);
+    expect(ownGet(t.useArmLoads, again)).toBe(true);
+  });
+
+  it('the same actions still work for existing joints, servo joints (hidden gearbox) and Custom', () => {
+    let s = edit(defaultSession(), (a) => patchJoint(a, 'J3', { drive: 'servo' }));
+    s = sessionReducer(s, { type: 'gearbox', slot: 'J2', fn: (x) => ({ ...x, D: 77 }) });
+    s = sessionReducer(s, { type: 'gearbox', slot: 'J3', fn: (x) => ({ ...x, D: 66 }) });
+    s = sessionReducer(s, { type: 'gearbox', slot: 'custom', fn: (x) => ({ ...x, D: 55 }) });
+    s = sessionReducer(s, { type: 'locks', slot: 'J2', fn: (l) => ({ ...l, limitOn: true }) });
+    s = sessionReducer(s, { type: 'useArm', joint: 'J4', value: false });
+    expect([gearboxOf(s, 'J2').D, gearboxOf(s, 'J3').D, gearboxOf(s, 'custom').D]).toEqual([77, 66, 55]);
+    expect(s.advisorLocks.J2.limitOn).toBe(true);
+    expect(s.useArmLoads.J4).toBe(false);
+  });
 });

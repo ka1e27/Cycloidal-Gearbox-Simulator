@@ -3,7 +3,7 @@ import {
   JOINT_IDS, PRESETS, JOINT_PRESET_SPECS, computeArm, defaultArmInputs, summarizeAllJoints, checkGearbox, closestPresetId,
   makeJoint, presetInputs,
 } from '../index';
-import type { GearboxInputs } from '../index';
+import type { ArmInputs, ArmJoint, GearboxInputs, SummaryOptions } from '../index';
 
 describe('joint presets (SPEC.md table)', () => {
   it('match the SPEC.md values', () => {
@@ -97,5 +97,40 @@ describe('all-joints summary for a configurable arm', () => {
     expect(closestPresetId(NaN)).toBe('J3');
     expect(closestPresetId(null)).toBe('J3');
     expect(closestPresetId(500)).toBe('J2');
+  });
+});
+
+describe('summary robustness and bearing flags', () => {
+  const gb: Record<string, GearboxInputs> = { J1: PRESETS.J1, J2: PRESETS.J2, J3: PRESETS.J3, J4: PRESETS.J4 };
+  it('never throws: empty joint list, null arm, null gearboxes or options, a null joint entry', () => {
+    const cases: [string, () => unknown][] = [
+      ['empty list', () => summarizeAllJoints({ joints: [], payload_g: 0, SF: 1.5, TdesFloor: 1 }, gb)],
+      ['null arm', () => summarizeAllJoints(null as unknown as ArmInputs, gb)],
+      ['null gearboxes', () => summarizeAllJoints(defaultArmInputs(), null as unknown as Record<string, GearboxInputs>)],
+      ['null options', () => summarizeAllJoints(defaultArmInputs(), gb, null as unknown as SummaryOptions)],
+      ['null joint', () => summarizeAllJoints({ ...defaultArmInputs(), joints: [null as unknown as ArmJoint, ...defaultArmInputs().joints.slice(1)] }, gb)],
+    ];
+    for (const [name, f] of cases) expect(f, name).not.toThrow();
+    const s = summarizeAllJoints({ joints: [], payload_g: 0, SF: 1.5, TdesFloor: 1 }, gb);
+    expect(s.arm.valid).toBe(false);
+    expect(s.rows.map((r) => r.joint)).toEqual(['J1', 'J2', 'J3', 'J4']); // the invalid result's fallback joints, typed torques
+    expect(s.rows.every((r) => !r.loadsFromArm && r.motor === null)).toBe(true);
+  });
+  it('fallback joints of an unusable joint list never pick up another joint’s motor', () => {
+    // 9 joints: too many, so the arm result falls back to the five default joints J1..J5, which are not these joints
+    const joints = Array.from({ length: 9 }, (_, i) => ({ ...makeJoint([], 'pitch'), id: `J${i + 11}`, motor: { Tpeak_Nm: 0.45, efficiency: 0.85 } }));
+    const s = summarizeAllJoints({ ...defaultArmInputs(), joints }, {});
+    expect(s.arm.valid).toBe(false);
+    expect([...s.rows, ...s.servos].every((r) => r.motor === null)).toBe(true);
+  });
+  it('rows carry the bearing flags for the display (vertical axis: axial load; tilted pitch: radial and axial)', () => {
+    const a = defaultArmInputs();
+    a.joints[4].drive = 'cycloidal';
+    const s = summarizeAllJoints(a, {});
+    expect(s.rows.map((r) => [r.joint, r.verticalAxis, r.tiltedPitch])).toEqual([
+      ['J1', true, false], ['J2', false, false], ['J3', false, false], ['J4', false, false], ['J5', false, true],
+    ]);
+    expect(s.rows[4].bearingAxial_N).toBeCloseTo(9.81 * 0.32, 12);
+    expect(s.rows[4].bearingTiltMoment_Nm).toBeCloseTo(9.81 * 0.03135, 12);
   });
 });

@@ -10,10 +10,14 @@ replaced by this beam model. The engine implements it in `src/calc/kernel.ts` (`
 
 * Each of the Zw pins is an Euler-Bernoulli beam (same EI for all), **fixed at x = 0** (the output face).
   H = discs·L + (discs+1)·gap is where the tie ring sits.
-* Disc k (k = 0 first, 1 second) loads every pin at a_k = gap + k(L+gap) + L/2.
+* Disc k (k = 0 first, 1 second) loads the pins at its mid-plane a_k = gap + k(L+gap) + L/2.
 * Pin forces at input angle θ (reference sweep θ_i = 2πi/240): the reference sine law of `unit_case()`,
   F_j = 1000·|tq_j| / Σ tq² over the loaded pins (tq_j < 0), acting along u = (cos θ, sin θ), at
-  r_j = Rw (cos χ_j, sin χ_j), χ_j = 2πj/Zw − θ/Zc. A second disc is 180° out of phase: −P_j on the same pins.
+  r_j = Rw (cos χ_j, sin χ_j), χ_j = 2πj/Zw − θ/Zc. A second disc is 180° out of phase: its eccentric points along −u,
+  so the same sine law with u → −u loads the **complementary** pins (tq_j > 0) with their own forces
+  1000·|tq_j| / Σ_{tq>0} tq², pushing them along −u. Both discs then give the output the same torque (+1000 N·mm per
+  N·m each), as they must. (The first version of this model put −P_j on the same pins as the first disc; that load
+  drives the output backwards, −1000 N·mm per N·m, and underestimated the two-disc bending by a factor of about 1.5 to 1.9.)
 * The tie ring is rigid and floating: in the plane it can translate (2 DOF) and rotate about the axis (1 DOF), so
   the tip forces it applies carry **no net force and no net moment about the axis**. The tips either cannot tilt
   (`ringClamped`, ring bolted to every pin) or can (`ringPinned`).
@@ -47,29 +51,32 @@ value max(P·a − P·a²/(2H), P·a²/(2H)) and the pinned ring gives the canti
 
 | Script | What it does | Result |
 |---|---|---|
-| `standoff_ring.py` | Lead's first check: closed form vs a penalty-constraint stiffness model; prints cantilever, SPEC ÷2 and ring values for the joints. | agreement within the penalty error |
-| `standoff_fem2.py` | Lead's exact-constraint FEM (Lagrange multipliers, nodes at the loads), clamped tip, 5 geometries × 24 angles. | max relative difference 4.2e-10 |
+| `standoff_ring.py` | Lead's first check: closed form vs a penalty-constraint stiffness model (60 elements, loads moved to the nearest node, penalty 1e12); prints cantilever, SPEC ÷2 and ring values for the joints. | one disc within about 1 %; two discs and long pins are outside the penalty model's accuracy (it was already 5 % and 70 % off before the load fix), so the exact FEMs below are the validation |
+| `standoff_fem2.py` | Lead's exact-constraint FEM (Lagrange multipliers, nodes at the loads), clamped tip, 5 geometries × 24 angles. | max relative difference 5.5e-10 |
 | `standoff_ref.py` | Reference values for the engine tests (240-step sweep, both tips), with FEM spot checks of the clamped tip. | table below |
-| `standoff_fem_both.py` | Same FEM with the tip-slope constraint optional, against the vectorized closed form in `../spec_checks.py`, both tips, 6 geometries (Zw 3 to 10, 1 and 2 discs, gap 0 to 1) × 12 angles. | clamped 4.2e-10, pinned 9.8e-10 |
+| `standoff_fem_both.py` | Same FEM with the tip-slope constraint optional, against the vectorized closed form in `../spec_checks.py`, both tips, 6 geometries (Zw 3 to 10, 1 and 2 discs, gap 0 to 1) × 12 angles. | clamped 5.5e-10, pinned 1.2e-9 |
 
 Reference values (Zw 6, L 6.35, gap 0.5, ratio 17; N·mm per N·m, one disc share):
 
 | Case | Rw | clamped | pinned | SPEC cantilever unit (F_in_unit·arm) |
 |---|---|---|---|---|
 | J2 85 / e1.3, 1 disc | 32.9 | 40.336879 | 55.075355 | 74.468085 |
-| J2 85 / e1.6, 2 discs | 32.3 | 51.031442 | 93.531433 | 217.234262 |
+| J2 85 / e1.6, 2 discs | 32.3 | 83.789835 | 139.221800 | 217.234262 |
 | J3 70 / e1.07, 1 disc | 25.86 | 51.317994 | 70.068800 | 94.740913 |
 | J1 60 / e0.92, 1 disc | 21.16 | 62.716604 | 85.632286 | 115.784499 |
 
 For the SPEC J2 case (Kc 2, T_des 8.8 N·m, M3 standoff Z = 11.55 mm³) this gives 61 MPa bolted, 84 MPa pinned and
 113 MPa cantilever, against the old heuristic 57 MPa. One disc: the bolted ring is 0.54 × the cantilever (the heuristic
-assumed 0.5). Two discs: the opposite loads of the two discs largely cancel through the ring, 0.23 × the cantilever.
+assumed 0.5). Two discs: each pin carries one disc's load at a time (the two discs load complementary halves of the
+pins, in opposite directions), and the ring spreads it to the other pins: the bolted ring is 0.39 × the cantilever for the
+J2 preset (70 MPa at Kc 2, T_des 8.8 N·m, share 0.55; pinned tips 117 MPa).
 
 ## Where it is tested
 
 * `src/calc/__tests__/standoff-ring.test.ts`: the table above to 1e-6, clamped ≤ pinned ≤ cantilever unit at every θ
-  for 300 random geometries, fast sweep = general closed form at every θ, exact 1/Rw scaling, the fixed-guided
-  textbook cases, the check wiring, normalization of old sessions.
+  for 300 random geometries, fast sweep = general closed form at every θ (one load set per disc), exact 1/Rw scaling,
+  both discs delivering +1000 N·mm per N·m on disjoint pin sets (odd Zw too), the J2 two-disc value against the old
+  "same pins" one, the fixed-guided textbook cases, the check wiring, normalization of old sessions.
 * `../spec_checks.py` (`standoff_ring_unit`) is an independent numpy implementation; `../generate_fixture.py` writes
   its unit moments (`u.Mc`, `u.Mp`) and the resulting check into `fixture.json` for every case, and cross-checks it
   against the lead's closed form from `standoff_ring.py` on every 12th case. `parity.test.ts` compares the engine with

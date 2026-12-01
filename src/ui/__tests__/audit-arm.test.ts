@@ -5,7 +5,10 @@
 //   pose A (worst case): links before the first pitch joint point up, from the first pitch joint on they point along x;
 //   pitch axis = y; yaw axis = z, or y when a pitch joint is upstream (worst case); roll axis = along its link;
 //   roll: the elements up to the next downstream non-roll joint k stay on the axis, everything beyond k is bent 90
-//   degrees (along y) at k; a roll with no such k has nothing off its axis.
+//   degrees (along y) at k; a roll with no such k has nothing off its axis. A roll with no pitch upstream turns the
+//   vertical base column, so its axis is z: it is computed like a base yaw (torque, inertia and bearing).
+//   bearing of a pitch whose axis an upstream roll or tilted yaw (a yaw or roll with a pitch upstream of it) can turn
+//   vertical: radial and axial = outboard weight, tilt = max(reach moment, radial x link offset).
 import { describe, expect, it } from 'vitest';
 import {
   armFromLegacy, computeArm, defaultArmInputs, makeJoint, type ArmInputs, type DriveType, type MotionType,
@@ -72,7 +75,8 @@ function reference(arm: ArmInputs): Ref[] {
     if (jn.motion === 'pitch' || tilted) {
       return { T: gravityTorque(outA, P[j], Y), I: inertiaAbout(outA, P[j], Y), W, reach, rollTilt: 0 };
     }
-    if (jn.motion === 'yaw') {
+    const verticalRoll = jn.motion === 'roll' && !js.slice(0, j).some((q) => q.motion === 'pitch');
+    if (jn.motion === 'yaw' || verticalRoll) {
       return { T: gravityTorque(outA, P[j], Z), I: inertiaAbout(outA, P[j], Z), W, reach, rollTilt: 0 };
     }
     // roll: lay the chain from this joint along +x (the roll axis); beyond the next non-roll joint k bend along +y
@@ -129,12 +133,15 @@ function checkAgainstReference(name: string, arm: ArmInputs) {
     near(m.Tdes, Math.max(arm.SF * m.Treq, floor), 1e-12, `${tag} Tdes`);
     const sum = m.bearingRadial_N + m.bearingAxial_N + m.bearingTiltMoment_Nm;
     if (jn.drive === 'servo') { near(sum, 0, 1e-12, `${tag} servo has no bearing loads`); return; }
-    const tilted = jn.motion === 'yaw' && arm.joints.slice(0, j).some((q) => q.motion === 'pitch');
+    const pitchBefore = (i: number) => arm.joints.slice(0, i).some((q) => q.motion === 'pitch');
+    const tilted = jn.motion === 'yaw' && pitchBefore(j);
+    const verticalRoll = jn.motion === 'roll' && !pitchBefore(j);
+    const tiltedPitch = jn.motion === 'pitch' && arm.joints.slice(0, j).some((q, k) => (q.motion === 'roll' || q.motion === 'yaw') && pitchBefore(k));
     if (jn.motion === 'pitch') {
       near(m.bearingRadial_N, e.W, 1e-9, `${tag} radial`);
-      near(m.bearingAxial_N, 0, 1e-12, `${tag} axial`);
-      near(m.bearingTiltMoment_Nm, e.W * jn.linkOffset_mm / 1000, 1e-9, `${tag} tilt`);
-    } else if (jn.motion === 'yaw') {
+      near(m.bearingAxial_N, tiltedPitch ? e.W : 0, 1e-9, `${tag} axial`);
+      near(m.bearingTiltMoment_Nm, tiltedPitch ? Math.max(e.reach, e.W * jn.linkOffset_mm / 1000) : e.W * jn.linkOffset_mm / 1000, 1e-9, `${tag} tilt`);
+    } else if (jn.motion === 'yaw' || verticalRoll) {
       near(m.bearingAxial_N, e.W, 1e-9, `${tag} axial`);
       near(m.bearingRadial_N, tilted ? e.W : 0, 1e-9, `${tag} radial`);
       near(m.bearingTiltMoment_Nm, tilted ? Math.max(e.reach, e.W * jn.linkOffset_mm / 1000) : e.reach, 1e-9, `${tag} overturning`);

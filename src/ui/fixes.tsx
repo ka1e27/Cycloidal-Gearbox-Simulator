@@ -11,7 +11,7 @@ import {
 } from '../calc';
 import { util } from './format';
 import { motorUsable } from './motorUi';
-import { CUSTOM, computeArmResult, effectiveInputs, type Session, type Slot } from './session';
+import { CUSTOM, computeArmResult, effectiveInputs, ownGet, type Session, type Slot } from './session';
 import { useStore } from './store';
 import { useToleranceVersion } from './tolerance';
 import { modelFor } from './workbench/status';
@@ -102,7 +102,8 @@ export function FixesProvider({ children }: { children: ReactNode }) {
   useEffect(() => () => { job.current?.job.cancel(); }, []);
 
   const slots = useMemo(() => {
-    const o: Record<string, { key: string; needed: boolean }> = {};
+    // keyed by joint id: no prototype, so an id never reads an Object.prototype member
+    const o = Object.create(null) as Record<string, { key: string; needed: boolean }>;
     for (const w of list) o[w.slot] = { key: w.key, needed: w.needed };
     return o;
   }, [list]);
@@ -124,9 +125,9 @@ const NONE: SlotFixes = { needed: false, report: null, pending: false };
 export function useFixes(slot: Slot | null): SlotFixes {
   const v = useContext(Ctx);
   if (!v || !slot) return NONE;
-  const s = v.slots[slot];
+  const s = ownGet(v.slots, slot);
   if (!s || !s.needed) return NONE;
-  const report = v.reports[s.key] ?? null;
+  const report = ownGet(v.reports, s.key) ?? null;
   return { needed: true, report: report && report.valid ? report : null, pending: !report };
 }
 

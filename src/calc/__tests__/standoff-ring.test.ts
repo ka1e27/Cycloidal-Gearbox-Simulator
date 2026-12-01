@@ -27,10 +27,14 @@ function rng(seed: number) {
   };
 }
 
-/** The reference sine-law pin forces at one input angle (the reference unit_case / pin_loads of the lead's scripts). */
-function pinLoads(Zw: number, Zp: number, Rw: number, th: number) {
+/**
+ * The reference sine-law pin forces at one input angle (the reference unit_case / pin_loads of the lead's scripts) from
+ * a disc whose eccentric points along sign * u: the first disc (sign +1) loads the pins with tq < 0 along +u, the second
+ * (sign -1, 180 deg out of phase) the complementary pins along -u. The pins sit at the output's angles for both discs.
+ */
+function pinLoads(Zw: number, Zp: number, Rw: number, th: number, sign = 1) {
   const Zc = Zp - 1;
-  const ux = Math.cos(th), uy = Math.sin(th);
+  const ux = sign * Math.cos(th), uy = sign * Math.sin(th);
   const rx: number[] = [], ry: number[] = [], tq: number[] = [];
   for (let j = 0; j < Zw; j++) {
     const chi = (2 * Math.PI * j) / Zw - th / Zc;
@@ -40,13 +44,13 @@ function pinLoads(Zw: number, Zp: number, Rw: number, th: number) {
   let s2 = 0;
   for (const q of tq) if (q < 0) s2 += q * q;
   const F = tq.map((q) => (q < 0 && s2 > 0 ? (1000 * Math.abs(q)) / s2 : 0));
-  return { rx, ry, Px: F.map((f) => f * ux), Py: F.map((f) => f * uy) };
+  return { rx, ry, F, Px: F.map((f) => f * ux), Py: F.map((f) => f * uy) };
 }
 
 // name, Zp, discs, Rw, clamped, pinned, cantilever unit (F_in_unit * arm) or null
 const REF: [string, number, number, number, number, number, number | null][] = [
   ['J2 85/e1.3 1 disc', 18, 1, 32.9, 40.336879, 55.075355, 74.468085],
-  ['J2 85/e1.6 2 discs', 18, 2, 32.3, 51.031442, 93.531433, 217.234262],
+  ['J2 85/e1.6 2 discs', 18, 2, 32.3, 83.789835, 139.2218, 217.234262],
   ['J3 70/e1.07 1 disc', 18, 1, 35 - 1.07 - 2.5 - (5 + 2.14) / 2 - 2, 51.317994, 70.0688, null],
   ['J1 60/e0.92 1 disc', 18, 1, 30 - 0.92 - 2.5 - (5 + 1.84) / 2 - 2, 62.716604, 85.632286, null],
 ];
@@ -68,7 +72,7 @@ describe('tied standoff moment: lead reference values (Zw 6, L 6.35, gap 0.5, ra
   }
 
   it('the engine reports the same unit moments and scales them by Kc * T_des * share / Z', () => {
-    for (const [id, Rw, clamped, pinned] of [['J2', 32.3, 51.031442, 93.531433], ['J3', 25.86, 51.317994, 70.0688]] as const) {
+    for (const [id, Rw, clamped, pinned] of [['J2', 32.3, 83.789835, 139.2218], ['J3', 25.86, 51.317994, 70.0688]] as const) {
       const r = checkGearbox(PRESETS[id]);
       expect(r.derived.Rw).toBeCloseTo(Rw, 9);
       expect(rel(r.unit.MRingClamped, clamped)).toBeLessThan(1e-6);
@@ -116,8 +120,10 @@ describe('tied standoff moment: properties', () => {
       const s = standoffRingSweep(Zw, Zp, nth, discs, L, gap, Rw, true);
       const { H, a, sign } = standoffStations(discs, L, gap);
       for (let t = 0; t < nth; t++) {
-        const p = pinLoads(Zw, Zp, Rw, (2 * Math.PI * t) / nth);
-        const loads = a.map((ak, k) => ({ a: ak, Px: p.Px.map((v) => sign[k] * v), Py: p.Py.map((v) => sign[k] * v) }));
+        const th = (2 * Math.PI * t) / nth;
+        const p = pinLoads(Zw, Zp, Rw, th);
+        // one load set per disc: the second disc (sign -1) loads the complementary pins along -u
+        const loads = a.map((ak, k) => { const q = pinLoads(Zw, Zp, Rw, th, sign[k]); return { a: ak, Px: q.Px, Py: q.Py }; });
         const mc = ringStandoffMoment(p.rx, p.ry, loads, H, 'clamped');
         const mp = ringStandoffMoment(p.rx, p.ry, loads, H, 'pinned');
         expect(Math.abs(s.clampedTheta![t] - mc)).toBeLessThanOrEqual(1e-9 * Math.max(1, mc));
@@ -131,6 +137,57 @@ describe('tied standoff moment: properties', () => {
     const b = standoffRingSweep(7, 19, 240, 2, 9.525, 0.8, 23.7);
     expect(rel(b.clamped * 23.7, a.clamped)).toBeLessThan(1e-12);
     expect(rel(b.pinned * 23.7, a.pinned)).toBeLessThan(1e-12);
+  });
+
+  it('two discs: each delivers the same output torque, the second one on the complementary pins along -u (odd Zw too)', () => {
+    const rnd = rng(11);
+    for (let c = 0; c < 200; c++) {
+      const Zw = 3 + Math.floor(rnd() * 10), Zp = 8 + Math.floor(rnd() * 23), Rw = 5 + rnd() * 60;
+      const th = rnd() * 2 * Math.PI;
+      const d1 = pinLoads(Zw, Zp, Rw, th, 1), d2 = pinLoads(Zw, Zp, Rw, th, -1);
+      const torque = (d: typeof d1) => d.rx.reduce((s, x, j) => s + x * d.Py[j] - d.ry[j] * d.Px[j], 0);
+      expect(rel(torque(d1), 1000), `Zw ${Zw} disc 1`).toBeLessThan(1e-12);
+      expect(rel(torque(d2), 1000), `Zw ${Zw} disc 2`).toBeLessThan(1e-12);
+      const ux = Math.cos(th), uy = Math.sin(th);
+      for (let j = 0; j < Zw; j++) {
+        expect(d1.F[j] > 0 && d2.F[j] > 0, `pin ${j} loaded by both discs`).toBe(false);
+        expect(d1.Px[j] * ux + d1.Py[j] * uy).toBeGreaterThanOrEqual(0);
+        expect(d2.Px[j] * ux + d2.Py[j] * uy).toBeLessThanOrEqual(0);
+      }
+    }
+  });
+
+  it('J2 two discs: the kernel loads the complementary pins (83.79), not "-P on the same pins" (the old 51.03)', () => {
+    const Zw = 6, Zp = 18, L = 6.35, gap = 0.5, Rw = 32.3, nth = 240;
+    const { H, a } = standoffStations(2, L, gap);
+    let same = 0, comp = 0;
+    for (let t = 0; t < nth; t++) {
+      const th = (2 * Math.PI * t) / nth;
+      const p = pinLoads(Zw, Zp, Rw, th), q = pinLoads(Zw, Zp, Rw, th, -1);
+      same = Math.max(same, ringStandoffMoment(p.rx, p.ry, [
+        { a: a[0], Px: p.Px, Py: p.Py }, { a: a[1], Px: p.Px.map((v) => -v), Py: p.Py.map((v) => -v) }], H, 'clamped'));
+      comp = Math.max(comp, ringStandoffMoment(p.rx, p.ry, [
+        { a: a[0], Px: p.Px, Py: p.Py }, { a: a[1], Px: q.Px, Py: q.Py }], H, 'clamped'));
+    }
+    const k = standoffRingSweep(Zw, Zp, nth, 2, L, gap, Rw);
+    expect(rel(same, 51.031442)).toBeLessThan(1e-6);
+    expect(rel(comp, 83.789835)).toBeLessThan(1e-6);
+    expect(rel(k.clamped, comp)).toBeLessThan(1e-12);
+    // one disc has no second load set: unchanged
+    expect(rel(standoffRingSweep(Zw, Zp, nth, 1, L, gap, 32.9).clamped, 40.336879)).toBeLessThan(1e-6);
+  });
+
+  it('a slender two-disc design that passed with the old loads fails the inner pin bending check', () => {
+    // J2 preset, two 12.7 mm discs, M2.5 standoffs (4.5 / 2.05): 109.7 MPa (0.73, pass) with "-P on the same pins"
+    const g: GearboxInputs = { ...PRESETS.J2, L: 12.7, rw: 2.25, innerPin: { ...PRESETS.J2.innerPin, od: 4.5, bore: 2.05 } };
+    const r = checkGearbox(g);
+    expect(r.valid).toBe(true);
+    const so = r.checks.find((c) => c.id === 'standoffBending')!;
+    expect(so.value).toBeGreaterThan(170);
+    expect(so.value).toBeLessThan(185);
+    expect(so.status).toBe('fail');
+    expect(r.verdict).toBe('fail');
+    expect(r.governing!.id).toBe('standoffBending');
   });
 
   it('equal parallel loads give the fixed-guided textbook value max(P a - P a^2/(2H), P a^2/(2H)); pinned gives P a', () => {

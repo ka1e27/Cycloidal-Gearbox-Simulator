@@ -16,6 +16,7 @@ import {
   MATERIALS,
   createGearboxModel,
   dxfClearancesOf,
+  dxfToleranceErrors,
   REAMED_HOLE_PLAY,
   STANDOFF_MATERIAL_LABEL,
   outerStandoffBore,
@@ -29,6 +30,7 @@ import {
 } from '../calc';
 import {
   DEFAULT_LAYER_COLORS,
+  IN_MM,
   NOTES_LAYER,
   asciiText,
   entityExtents,
@@ -312,17 +314,64 @@ export function trimNum(v: number, dp = 3): string {
 
 const fix = (v: number, dp = 2): string => (Number.isFinite(v) ? v.toFixed(dp) : '?');
 
-/** Part ids in sheet order, plus 'all'. */
-export type PartId = 'disc' | 'housing' | 'outputPlate' | 'cam' | 'pins';
+/**
+ * Part ids in sheet order, plus 'all'. 'discB' (the second disc, when it cannot be a copy of the first) exists only for
+ * some two-disc gearboxes; PART_IDS lists the parts every export has.
+ */
+export type PartId = 'disc' | 'discB' | 'housing' | 'outputPlate' | 'cam' | 'pins';
 export const PART_IDS: readonly PartId[] = ['disc', 'housing', 'outputPlate', 'cam', 'pins'];
 
 const PART_META: Record<PartId, { title: string; layer: string; slug: string }> = {
   disc: { title: 'Cycloidal disc', layer: 'DISC', slug: 'cycloid-disc' },
+  discB: { title: 'Cycloidal disc B', layer: 'DISC_B', slug: 'cycloid-disc-B' },
   housing: { title: 'Ring-pin housing plate', layer: 'HOUSING', slug: 'ring-housing-plate' },
   outputPlate: { title: 'Output / tie plate', layer: 'OUTPUT_PLATE', slug: 'output-tie-plate' },
   cam: { title: 'Eccentric cam', layer: 'CAM', slug: 'eccentric-cam' },
   pins: { title: 'Pins, bushings and bolts', layer: 'PINS', slug: 'pins-bushings' },
 };
+
+export interface SecondDisc {
+  /** Disc 2 is a copy of disc 1 (turned by `turnDeg` on assembly); false: disc B, holes turned by `holeOffsetDeg` */
+  copy: boolean;
+  /** A copy: how far disc 2 is turned about its centre relative to disc 1, deg (a multiple of the hole pitch), else null */
+  turnDeg: number | null;
+  /** That turn in hole pitches (360/Zw), or null */
+  turnPitches: number | null;
+  /** Disc B: its inner holes are turned by 180/Zc deg relative to its lobes (disc A: holes at 0), else 0 */
+  holeOffsetDeg: number;
+}
+
+/**
+ * The second of two discs (cams 180 deg apart). It meshes like disc 1 at input theta + pi, so its lobes are turned by
+ * -pi/Zc (mod a lobe) relative to disc 1, while its holes must stay on the same output pins. Turned by
+ * phi = (2j - 1) pi/Zc (any j: a lobe symmetry), it is a copy of disc 1 exactly when phi is a multiple of the hole pitch
+ * 2 pi/Zw (e.g. Zp 18 with Zw 6: phi = 180 deg). Otherwise it is a different part, disc B: the same profile with its
+ * holes at Rw dir(2 pi k/Zw + pi/Zc).
+ */
+export function secondDiscOf(Zp: number, Zw: number): SecondDisc {
+  const Zc = Zp - 1;
+  const pitch = 360 / Zw;
+  let best: number | null = null;
+  for (let j = 0; j < 2 * Zc; j++) {
+    let phi = ((2 * j - 1) * 180) / Zc;
+    phi -= Math.floor(phi / 360) * 360;
+    const r = phi / pitch;
+    if (Math.abs(r - Math.round(r)) < 1e-9 && (best === null || phi < best)) best = phi;
+  }
+  if (best !== null) return { copy: true, turnDeg: best, turnPitches: Math.round(best / pitch), holeOffsetDeg: 0 };
+  return { copy: false, turnDeg: null, turnPitches: null, holeOffsetDeg: 180 / Zc };
+}
+
+/** ISO 273 clearance holes, fine (close) series, mm: the inner standoff screws in the output and tie plates. */
+export const SCREW_CLEARANCE_HOLES: Readonly<Record<string, number>> = Object.freeze({
+  M2: 2.2, 'M2.5': 2.7, M3: 3.2, M4: 4.3, M5: 5.3, M6: 6.4, M8: 8.4, M10: 10.5, M12: 13, M16: 17, M20: 21,
+});
+
+/** Clearance hole for a metric screw of this nominal size, mm (the table, else about 7 % over size, rounded up to 0.1 mm). */
+export function screwClearanceHole(nominal: number): number {
+  const hit = SCREW_CLEARANCE_HOLES[`M${trimNum(nominal, 1)}`];
+  return hit ?? Math.ceil(nominal * 1.07 * 10 - 1e-9) / 10;
+}
 
 export const EXPORT_LAYERS: DxfLayer[] = [
   ...PART_IDS.map((id) => ({ name: PART_META[id].layer, color: DEFAULT_LAYER_COLORS[PART_META[id].layer] })),
@@ -364,6 +413,10 @@ export interface ExportInfo {
   pointCount: number;
   chordError: number;
   minLobeRadius: number;
+  /** Two discs: whether the second one is a copy of the first (and how it is turned) or a separate disc B; null for one disc */
+  secondDisc: SecondDisc | null;
+  /** Clearance hole of the inner standoff screws in the output / tie plate, mm (null for solid inner pins) */
+  screwHole: number | null;
 }
 
 export interface PartsResult {
@@ -377,7 +430,13 @@ export interface PartsResult {
   /** Used in file names, e.g. "J3_D46_e0.863_Zp18" */
   tag: string;
   label: string;
+  /** Unit the notes are written in (buildDxf rebuilds the parts from `source` for another unit) */
+  units: DxfUnits;
+  source: { inputs: GearboxInputs; options: Partial<ExportOptions> } | null;
 }
+
+/** A requested feature that cannot be drawn (a zero or negative size): the export fails with this message. */
+class DxfPartError extends Error {}
 
 const NOTE_H = 2.5;
 const NOTE_LINE = NOTE_H * 1.7;
@@ -389,9 +448,12 @@ class PartBuilder {
   entities: DxfEntity[] = [];
   summary: string[] = [];
   warnings: string[] = [];
-  constructor(readonly layer: string) {}
-  circle(cx: number, cy: number, r: number): void {
-    if (!(r > 0) || !Number.isFinite(r) || !Number.isFinite(cx) || !Number.isFinite(cy)) return;
+  constructor(readonly layer: string, readonly title = 'This part') {}
+  /** A circle; a requested one that cannot be drawn (radius not > 0, or not finite) fails the export (never dropped). */
+  circle(cx: number, cy: number, r: number, what = 'a hole'): void {
+    if (!(r > 0) || !Number.isFinite(r) || !Number.isFinite(cx) || !Number.isFinite(cy)) {
+      throw new DxfPartError(`${this.title}: ${what} would have a diameter of ${Number.isFinite(r) ? (2 * r).toFixed(3) : String(2 * r)} mm, so it cannot be drawn. Check the sizes and clearances.`);
+    }
     this.entities.push({ type: 'CIRCLE', layer: this.layer, cx, cy, r });
   }
   poly(points: DxfPoint[], closed = true): void {
@@ -427,10 +489,10 @@ class PartBuilder {
   }
 }
 
-function ringOfCircles(b: PartBuilder, count: number, radius: number, dia: number, startDeg = 0): void {
+function ringOfCircles(b: PartBuilder, count: number, radius: number, dia: number, startDeg = 0, what = 'a hole'): void {
   for (let k = 0; k < count; k++) {
     const a = (2 * Math.PI * k) / count + (startDeg * Math.PI) / 180;
-    b.circle(radius * Math.cos(a), radius * Math.sin(a), dia / 2);
+    b.circle(radius * Math.cos(a), radius * Math.sin(a), dia / 2, what);
   }
 }
 
@@ -473,14 +535,20 @@ export function buildParts(
   model?: GearboxModel,
 ): PartsResult {
   const o = normalizeExportOptions({ ...DEFAULT_EXPORT_OPTIONS, ...optionsIn });
-  const fail = (errors: string[]): PartsResult => ({ ok: false, errors, warnings: [], parts: [], info: null, tag: '', label });
+  const fail = (errors: string[]): PartsResult => ({ ok: false, errors, warnings: [], parts: [], info: null, tag: '', label, units: o.units, source: null });
   try {
-    // the clearances that are gearbox inputs (one source of truth with the tolerance analysis)
+    // the clearances that are gearbox inputs (one source of truth with the tolerance analysis): unusable values fail
+    const tolErr = dxfToleranceErrors(inputs);
+    if (tolErr.length) return fail(tolErr);
     const tc = dxfClearancesOf(inputs);
     o.profileClearance = tc.profileClearance;
     o.pinHoleClearance = tc.pinHoleClearance;
     const optErr = Object.values(validateExportOptions(o));
     if (optErr.length) return fail(optErr as string[]);
+    // notes are written in the file's unit (geometry is scaled by writeDxf): lengths in mm in, text in mm or inches out
+    const inch = o.units === 'in';
+    const U = inch ? 'in' : 'mm';
+    const len = (v: number, dp = 2): string => (inch ? fix(v / IN_MM, Math.min(6, dp + 2)) : fix(v, dp));
     const m = model ?? createGearboxModel(inputs);
     const r = m.result;
     if (!r.valid) return fail(r.errors.length ? r.errors : ['The gearbox inputs are not valid yet.']);
@@ -500,17 +568,19 @@ export function buildParts(
     const parts: PartDrawing[] = [];
     const tag = fileTag(label, inputs.D, e, Zp);
 
-    // ---- disc
-    {
-      const b = new PartBuilder('DISC');
+    // ---- disc, and disc B when the second of two discs cannot be a copy of the first (secondDiscOf)
+    const second = inputs.discs === 2 ? secondDiscOf(Zp, Zw) : null;
+    const discB = second !== null && !second.copy;
+    const boreD = inputs.Db + o.discHoleClearance;
+    const holeD = d.dh + tc.innerHoleClearance;
+    const discPart = (id: 'disc' | 'discB', title: string, make: number, holeStartDeg: number, roleNotes: string[]): PartDrawing => {
+      const b = new PartBuilder(PART_META[id].layer, title);
       b.poly(prof.points, true);
-      const boreD = inputs.Db + o.discHoleClearance;
-      const holeD = d.dh + tc.innerHoleClearance;
-      if (inputs.Db > 0) b.circle(0, 0, boreD / 2);
-      ringOfCircles(b, Zw, d.Rw, holeD);
+      if (inputs.Db > 0) b.circle(0, 0, boreD / 2, 'the centre bore');
+      ringOfCircles(b, Zw, d.Rw, holeD, holeStartDeg, `the ${Zw} inner pin holes`);
       b.summary.push(`Profile: closed polyline, ${prof.points.length} points (${ppl} per lobe, ${Zc} lobes)`);
       if (inputs.Db > 0) b.summary.push(`Centre bore: dia ${fix(boreD)} mm`);
-      b.summary.push(`${Zw} inner holes: dia ${fix(holeD)} mm on radius ${fix(d.Rw)} mm (inner hole clearance ${fix(tc.innerHoleClearance, 3)} mm)`);
+      b.summary.push(`${Zw} inner holes: dia ${fix(holeD)} mm on radius ${fix(d.Rw)} mm (inner hole clearance ${fix(tc.innerHoleClearance, 3)} mm)${holeStartDeg ? `, hole 1 at ${trimNum(holeStartDeg, 3)} deg` : ''}`);
       if (r.cusp) {
         b.warnings.push('The engine flags a cusp or undercut on the disc profile (a lobe radius of curvature under 0.3 mm). The profile is exported anyway: check it before cutting.');
       } else if (prof.cusp) {
@@ -518,16 +588,41 @@ export function buildParts(
       }
       if (!prof.simple) b.warnings.push('The disc outline may cross itself (a loop at a lobe). Exported anyway: inspect it before cutting.');
       if (inputs.Db > 0 && d.ligBore < 0) b.warnings.push('The bearing bore touches or crosses the inner holes.');
-      const notes = [
-        `${PART_META.disc.title.toUpperCase()}  ${label}  make ${inputs.discs}${inputs.discs === 2 ? ' (2 discs, 180 deg out of phase)' : ''}`,
-        `Zp ${Zp}  Zc ${Zc} lobes  ratio ${Zc}:1  D ${fix(inputs.D)}  e ${fix(e, 3)}  rr ${fix(rr, 3)}  L ${fix(inputs.L, 3)}`,
-        `Material ${materialLabel(inputs.discMaterial)}  thickness ${fix(inputs.L, 3)} mm`,
-        `Profile offset ${fix(off, 3)} mm (rr ${fix(rr, 3)} + clearance ${fix(o.profileClearance, 3)})`,
-        `Profile ${prof.points.length} pts, chord error <= ${fix(prof.chordError, 4)} mm; root R ${fix(Rp - e - off, 3)}  tip R ${fix(Rp + e - off, 3)}`,
-        `Bore dia ${fix(boreD)}  ${Zw} holes dia ${fix(holeD)} on R ${fix(d.Rw)}`,
-      ];
-      b.notes(notes);
-      parts.push(b.finish('disc', inputs.discs));
+      b.notes([
+        `${title.toUpperCase()}  ${label}  make ${make}${inputs.discs === 2 && !discB ? ' (2 discs, 180 deg out of phase)' : ''}`,
+        `Zp ${Zp}  Zc ${Zc} lobes  ratio ${Zc}:1  D ${len(inputs.D)}  e ${len(e, 3)}  rr ${len(rr, 3)}  L ${len(inputs.L, 3)}`,
+        `Material ${materialLabel(inputs.discMaterial)}  thickness ${len(inputs.L, 3)} ${U}`,
+        `Profile offset ${len(off, 3)} ${U} (rr ${len(rr, 3)} + clearance ${len(o.profileClearance, 3)})`,
+        `Profile ${prof.points.length} pts, chord error <= ${len(prof.chordError, 4)} ${U}; root R ${len(Rp - e - off, 3)}  tip R ${len(Rp + e - off, 3)}`,
+        `Bore dia ${len(boreD)}  ${Zw} holes dia ${len(holeD)} on R ${len(d.Rw)}${holeStartDeg ? `, hole 1 at ${trimNum(holeStartDeg, 3)} deg from the lobe root on +x` : ''}`,
+        ...roleNotes,
+        `Units: ${U}`,
+      ]);
+      const part = b.finish(id, make);
+      part.title = title;
+      return part;
+    };
+    if (!second) {
+      parts.push(discPart('disc', PART_META.disc.title, 1, 0, []));
+    } else if (second.copy) {
+      const turn = second.turnDeg ?? 0;
+      const k = second.turnPitches ?? 0;
+      parts.push(discPart('disc', PART_META.disc.title, 2, 0, [
+        `Disc 2: this part on the cam 180 deg from disc 1, turned ${trimNum(turn, 3)} deg`,
+        `(${k} hole pitch${k === 1 ? '' : 'es'}) relative to disc 1, so its holes stay on the pins`,
+        'and its lobes sit half a lobe out of phase. Mark hole 1 on both.',
+      ]));
+    } else {
+      const off2 = second.holeOffsetDeg;
+      parts.push(discPart('disc', 'Cycloidal disc A', 1, 0, [
+        'Disc A, on cam 1. Disc B (cam 2, 180 deg) is a DIFFERENT part:',
+        `its holes are turned ${trimNum(off2, 3)} deg (180/Zc) from the lobes.`,
+      ]));
+      parts.push(discPart('discB', PART_META.discB.title, 1, off2, [
+        `Disc B, on cam 2 (180 deg from disc A): same profile, the ${Zw} holes`,
+        `turned ${trimNum(off2, 3)} deg (180/Zc). With Zw ${Zw} and Zc ${Zc} a copy of disc A`,
+        "cannot mesh half a lobe out of phase. Hole 1 on disc A's hole 1 pin.",
+      ]));
     }
 
     // ---- housing plate
@@ -535,16 +630,16 @@ export function buildParts(
     let ringPts = 0;
     if (ig) {
       // one ring housing with the teeth machined in (Addition 12)
-      const b = new PartBuilder('HOUSING');
+      const b = new PartBuilder('HOUSING', 'Ring housing');
       const pts = ringProfile(Zp, Rp, rr, ig.Rh, ig.toolRadius, o.maxChordError);
       if (!pts.length) return fail(['The machined ring profile cannot be built: the tool radius does not fit between the teeth.']);
       ringPts = pts.length;
       b.poly(pts, true);
       const R = d.housingOD / 2;
-      b.circle(0, 0, R);
+      b.circle(0, 0, R, 'the outline');
       const nH = Math.round(o.housingHoleCount);
       const bcR = (ig.Rh + R) / 2;
-      if (nH > 0) ringOfCircles(b, nH, bcR, o.housingHoleDia, 180 / nH);
+      if (nH > 0) ringOfCircles(b, nH, bcR, o.housingHoleDia, 180 / nH, 'the mounting holes');
       const thick = ig.toothLength + 2 * inputs.gap;
       b.summary.push(`Internal tooth profile: closed polyline, ${pts.length} points (${Zp} teeth radius ${fix(rr, 3)} on dia ${fix(inputs.D)}, root dia ${fix(2 * ig.Rh, 3)}, tool fillets r ${fix(ig.toolRadius, 2)})`);
       b.summary.push(`Outline: circle dia ${fix(d.housingOD)} mm (2*R_h + 2*wall)`);
@@ -554,16 +649,17 @@ export function buildParts(
       if (ig.filletClearance < 0.05) b.warnings.push('Ring housing: the tool fillets reach into the disc path (see the tool fillet clearance check). Use a smaller end mill.');
       b.notes([
         `RING HOUSING (INTEGRAL TEETH)  ${label}  make 1`,
-        `Material ${materialLabel(inputs.outerPin.housingMaterial ?? inputs.outerPin.material)}  thickness ${fix(thick, 2)} (tooth length ${fix(ig.toothLength, 2)} + 2*gap ${fix(inputs.gap, 2)})`,
-        `${Zp} teeth r ${fix(rr, 3)} on D ${fix(inputs.D)}  tip R ${fix(Rp - rr, 3)}  root R ${fix(ig.Rh, 3)} (clearance ${fix(ig.rootClearance, 2)})`,
-        `Cut with an end mill of radius <= ${fix(ig.toolRadius, 2)} (fillets r ${fix(ig.toolRadius, 2)} drawn; largest that clears the disc ${fix(ig.maxToolRadius, 2)})`,
-        `Outline dia ${fix(d.housingOD)} = 2*R_h + 2*wall ${fix(inputs.wall)}${nH > 0 ? `  ${nH} holes dia ${fix(o.housingHoleDia)} on dia ${fix(2 * bcR)}` : ''}`,
+        `Material ${materialLabel(inputs.outerPin.housingMaterial ?? inputs.outerPin.material)}  thickness ${len(thick, 2)} (tooth length ${len(ig.toothLength, 2)} + 2*gap ${len(inputs.gap, 2)})`,
+        `${Zp} teeth r ${len(rr, 3)} on D ${len(inputs.D)}  tip R ${len(Rp - rr, 3)}  root R ${len(ig.Rh, 3)} (clearance ${len(ig.rootClearance, 2)})`,
+        `Cut with an end mill of radius <= ${len(ig.toolRadius, 2)} (fillets r ${len(ig.toolRadius, 2)} drawn; largest that clears the disc ${len(ig.maxToolRadius, 2)})`,
+        `Outline dia ${len(d.housingOD)} = 2*R_h + 2*wall ${len(inputs.wall)}${nH > 0 ? `  ${nH} holes dia ${len(o.housingHoleDia)} on dia ${len(2 * bcR)}` : ''}`,
         'End covers: plain plates with the same outline and holes (not drawn). Grease the teeth.',
+        `Units: ${U}`,
       ]);
       parts.push(b.finish('housing', 1));
     } else if (inputs.outerPin.construction === 'shoulderBolt') {
       // shoulder bolts: the shoulder sits in reamed holes of one plate, the thread screws into the far plate
-      const b = new PartBuilder('HOUSING');
+      const b = new PartBuilder('HOUSING', PART_META.housing.title);
       const sb = shoulderBoltFor(rr);
       const shoulderD = 2 * rr;
       const holeD = shoulderD + o.pinHoleClearance;
@@ -572,14 +668,14 @@ export function buildParts(
       const R = d.housingOD / 2;
       const off = d.housingOD + 10;
       // plate 1 (shoulder side) at the origin, plate 2 (far, tapped) to its right
-      b.circle(0, 0, R);
-      ringOfCircles(b, Zp, Rp, holeD);
-      b.circle(off, 0, R);
+      b.circle(0, 0, R, 'the outline');
+      ringOfCircles(b, Zp, Rp, holeD, 0, 'the shoulder holes');
+      b.circle(off, 0, R, 'the outline');
       if (tapD != null) for (let i = 0; i < Zp; i++) {
         const a = (2 * Math.PI * i) / Zp;
-        b.circle(off + Rp * Math.cos(a), Rp * Math.sin(a), tapD / 2);
+        b.circle(off + Rp * Math.cos(a), Rp * Math.sin(a), tapD / 2, 'the tap-drill holes');
       }
-      if (o.housingCentreHole) { b.circle(0, 0, o.housingCentreDia / 2); b.circle(off, 0, o.housingCentreDia / 2); }
+      if (o.housingCentreHole) { b.circle(0, 0, o.housingCentreDia / 2, 'the centre hole'); b.circle(off, 0, o.housingCentreDia / 2, 'the centre hole'); }
       b.summary.push(`Outline: circle dia ${fix(d.housingOD)} mm (D + 2*rr + 2*wall), two plates side by side`);
       b.summary.push(`Plate 1 (shoulder side, left): ${Zp} holes dia ${fix(holeD, 3)} mm (shoulder ${fix(shoulderD, 3)} + ${fix(o.pinHoleClearance, 3)}, ream to fit) on dia ${fix(inputs.D)} mm`);
       b.summary.push(tapD != null
@@ -592,16 +688,17 @@ export function buildParts(
       if (!sb) b.warnings.push(`Housing plate: a ${fix(shoulderD, 3)} mm shoulder is not a catalog shoulder bolt, so the far plate has no tap holes. Pick a shoulder bolt size.`);
       b.notes([
         `${PART_META.housing.title.toUpperCase()}  ${label}  make 2 (1 shoulder plate + 1 tapped plate)`,
-        `Outline dia ${fix(d.housingOD)} = D ${fix(inputs.D)} + 2*rr ${fix(rr, 3)} + 2*wall ${fix(inputs.wall)}`,
-        `Left, shoulder plate: ${Zp} holes dia ${fix(holeD, 3)} on D ${fix(inputs.D)} (shoulder ${fix(shoulderD, 3)} + ${fix(o.pinHoleClearance, 3)}, reamed fit)`,
-        `Far plate: tap for ${thread}${tapD != null ? ` (tap drill ${fix(tapD, 3)})` : ''}; set plate spacing with the housing ring, not the shoulder length`,
-        `Shoulder bolts ${sb ? `${sb.label} x ${sb.thread}` : `${fix(shoulderD, 3)} mm`}: shoulder span ${fix(d.span, 3)} mm between plates`,
-        o.housingCentreHole ? `Centre hole dia ${fix(o.housingCentreDia)}` : 'No centre hole',
+        `Outline dia ${len(d.housingOD)} = D ${len(inputs.D)} + 2*rr ${len(rr, 3)} + 2*wall ${len(inputs.wall)}`,
+        `Left, shoulder plate: ${Zp} holes dia ${len(holeD, 3)} on D ${len(inputs.D)} (shoulder ${len(shoulderD, 3)} + ${len(o.pinHoleClearance, 3)}, reamed fit)`,
+        `Far plate: tap for ${thread}${tapD != null ? ` (tap drill ${len(tapD, 3)})` : ''}; set plate spacing with the housing ring, not the shoulder length`,
+        `Shoulder bolts ${sb ? `${sb.label} x ${sb.thread}` : `${len(shoulderD, 3)} ${U}`}: shoulder span ${len(d.span, 3)} ${U} between plates`,
+        o.housingCentreHole ? `Centre hole dia ${len(o.housingCentreDia)}` : 'No centre hole',
+        `Units: ${U}`,
       ]);
       parts.push(b.finish('housing', 2));
     } else if (inputs.outerPin.construction === 'standoff') {
       // round female-female standoffs: both plates alike, the ends in milled pockets (or only screwed on), a screw from each side
-      const b = new PartBuilder('HOUSING');
+      const b = new PartBuilder('HOUSING', PART_META.housing.title);
       const so = outerStandoffFor(rr, inputs.outerPin.standoffId);
       const pockets = outerStandoffSpecOf(inputs.outerPin).pocketLocated;
       const od = 2 * rr;
@@ -611,10 +708,10 @@ export function buildParts(
       const depth = o.standoffPocketDepth ?? defaultPocketDepth(o.units);
       const depthText = o.units === 'in' ? `${fix(depth, 3)} mm (${trimNum(depth / 25.4, 4)} in)` : `${fix(depth, 2)} mm`;
       const R = d.housingOD / 2;
-      b.circle(0, 0, R);
-      if (pockets) ringOfCircles(b, Zp, Rp, pocketD);
-      if (clrD != null) ringOfCircles(b, Zp, Rp, clrD);
-      if (o.housingCentreHole) b.circle(0, 0, o.housingCentreDia / 2);
+      b.circle(0, 0, R, 'the outline');
+      if (pockets) ringOfCircles(b, Zp, Rp, pocketD, 0, 'the standoff pockets');
+      if (clrD != null) ringOfCircles(b, Zp, Rp, clrD, 0, 'the screw clearance holes');
+      if (o.housingCentreHole) b.circle(0, 0, o.housingCentreDia / 2, 'the centre hole');
       const outerD = pockets ? pocketD : clrD ?? od;
       b.summary.push(`Outline: circle dia ${fix(d.housingOD)} mm (D + 2*rr + 2*wall), make 2 (both plates alike)`);
       if (pockets) b.summary.push(`${Zp} pockets: dia ${fix(pocketD, 3)} mm (standoff OD ${fix(od, 3)} + ${fix(o.pinHoleClearance, 3)}), ${depthText} deep, on dia ${fix(inputs.D)} mm`);
@@ -627,24 +724,25 @@ export function buildParts(
       if (o.housingCentreHole && o.housingCentreDia / 2 > Rp - outerD / 2 - 0.5) b.warnings.push('Housing plate: the centre hole runs into the standoff holes. Make it smaller.');
       b.notes([
         `${PART_META.housing.title.toUpperCase()}  ${label}  make 2 (standoffs span two plates, both alike)`,
-        `Outline dia ${fix(d.housingOD)} = D ${fix(inputs.D)} + 2*rr ${fix(rr, 3)} + 2*wall ${fix(inputs.wall)}`,
+        `Outline dia ${len(d.housingOD)} = D ${len(inputs.D)} + 2*rr ${len(rr, 3)} + 2*wall ${len(inputs.wall)}`,
         pockets
-          ? `${Zp} pockets dia ${fix(pocketD, 3)} x ${depthText} deep on D ${fix(inputs.D)} (standoff OD ${fix(od, 3)} + ${fix(o.pinHoleClearance, 3)}), mill to fit`
+          ? `${Zp} pockets dia ${len(pocketD, 3)} x ${len(depth, 2)} ${U} deep on D ${len(inputs.D)} (standoff OD ${len(od, 3)} + ${len(o.pinHoleClearance, 3)}), mill to fit`
           : `${Zp} standoffs screwed on through clearance holes (no pockets): hole play sets the pin position`,
-        clrD != null ? `${Zp} clearance holes dia ${fix(clrD, 3)} through for ${thread} screws${pockets ? ' (pocket centres)' : ''}` : 'Screw holes: pick a catalog standoff',
-        'Standoff length sets plate spacing (±0.1 mm typical); check the axial gaps or set spacing with the housing ring',
+        clrD != null ? `${Zp} clearance holes dia ${len(clrD, 3)} through for ${thread} screws${pockets ? ' (pocket centres)' : ''}` : 'Screw holes: pick a catalog standoff',
+        `Standoff length sets plate spacing (±${len(0.1, 1)} ${U} typical); check the axial gaps or set spacing with the housing ring`,
         'Round standoffs only, not hex (the disc slides on the round OD)',
-        o.housingCentreHole ? `Centre hole dia ${fix(o.housingCentreDia)}` : 'No centre hole',
+        o.housingCentreHole ? `Centre hole dia ${len(o.housingCentreDia)}` : 'No centre hole',
+        `Units: ${U}`,
       ]);
       parts.push(b.finish('housing', 2));
     } else {
-      const b = new PartBuilder('HOUSING');
+      const b = new PartBuilder('HOUSING', PART_META.housing.title);
       const outer = inputs.outerPin.construction === 'boltBushing';
       const holeD = (outer ? inputs.outerPin.shankDia : 2 * rr) + o.pinHoleClearance;
       const R = d.housingOD / 2;
-      b.circle(0, 0, R);
-      ringOfCircles(b, Zp, Rp, holeD);
-      if (o.housingCentreHole) b.circle(0, 0, o.housingCentreDia / 2);
+      b.circle(0, 0, R, 'the outline');
+      ringOfCircles(b, Zp, Rp, holeD, 0, 'the pin holes');
+      if (o.housingCentreHole) b.circle(0, 0, o.housingCentreDia / 2, 'the centre hole');
       b.summary.push(`Outline: circle dia ${fix(d.housingOD)} mm (D + 2*rr + 2*wall)`);
       b.summary.push(`${Zp} pin holes: dia ${fix(holeD)} mm (${outer ? 'bolt shank' : 'pin OD'} + ${fix(o.pinHoleClearance)}) on dia ${fix(inputs.D)} mm`);
       if (o.housingCentreHole) b.summary.push(`Centre hole: dia ${fix(o.housingCentreDia)} mm`);
@@ -652,44 +750,56 @@ export function buildParts(
       if (o.housingCentreHole && o.housingCentreDia / 2 > Rp - holeD / 2 - 0.5) b.warnings.push('Housing plate: the centre hole runs into the pin holes. Make it smaller.');
       b.notes([
         `${PART_META.housing.title.toUpperCase()}  ${label}  make 2 (pins span two plates)`,
-        `Outline dia ${fix(d.housingOD)} = D ${fix(inputs.D)} + 2*rr ${fix(rr, 3)} + 2*wall ${fix(inputs.wall)}`,
-        `${Zp} holes dia ${fix(holeD)} on D ${fix(inputs.D)}  (${outer ? `bolt shank ${fix(inputs.outerPin.shankDia)}` : `solid pin OD ${fix(2 * rr)}`} + ${fix(o.pinHoleClearance)})`,
-        o.housingCentreHole ? `Centre hole dia ${fix(o.housingCentreDia)}` : 'No centre hole',
-        `Pin span ${fix(d.span, 3)} mm between plates`,
+        `Outline dia ${len(d.housingOD)} = D ${len(inputs.D)} + 2*rr ${len(rr, 3)} + 2*wall ${len(inputs.wall)}`,
+        `${Zp} holes dia ${len(holeD)} on D ${len(inputs.D)}  (${outer ? `bolt shank ${len(inputs.outerPin.shankDia)}` : `solid pin OD ${len(2 * rr)}`} + ${len(o.pinHoleClearance)})`,
+        o.housingCentreHole ? `Centre hole dia ${len(o.housingCentreDia)}` : 'No centre hole',
+        `Pin span ${len(d.span, 3)} ${U} between plates`,
+        `Units: ${U}`,
       ]);
       parts.push(b.finish('housing', 2));
     }
     if (ig) parts[parts.length - 1].title = 'Ring housing (integral teeth)';
 
     // ---- output / tie plate
+    let screwHole: number | null = null;
     {
-      const b = new PartBuilder('OUTPUT_PLATE');
+      const b = new PartBuilder('OUTPUT_PLATE', PART_META.outputPlate.title);
       const standoff = inputs.innerPin.construction === 'standoff';
       const thread = standoffThread(inputs.innerPin.bore, inputs.innerPin.od);
-      const holeD = (standoff ? thread.nominal : 2 * inputs.rw) + o.pinHoleClearance;
+      // standoff screws: a normal clearance hole for the thread (ISO 273 fine), not the outer pin hole play;
+      // solid pins: the pin OD + the pin hole clearance
+      if (standoff) screwHole = screwClearanceHole(thread.nominal);
+      const holeD = standoff ? (screwHole as number) : 2 * inputs.rw + o.pinHoleClearance;
       const autoOd = 2 * d.Rw + 2 * inputs.rw + 2 * OUTPUT_PLATE_MARGIN;
       const outlineD = o.plateOutlineDia ?? autoOd;
-      b.circle(0, 0, outlineD / 2);
-      ringOfCircles(b, Zw, d.Rw, holeD);
-      if (o.outputCentreHole) b.circle(0, 0, o.outputCentreDia / 2);
+      const depth = o.standoffPocketDepth ?? defaultPocketDepth(o.units);
+      b.circle(0, 0, outlineD / 2, 'the outline');
+      ringOfCircles(b, Zw, d.Rw, holeD, 0, standoff ? 'the standoff screw holes' : 'the pin holes');
+      if (o.outputCentreHole) b.circle(0, 0, o.outputCentreDia / 2, 'the centre hole');
       b.summary.push(`Outline: circle dia ${fix(outlineD)} mm${o.plateOutlineDia == null ? ' (auto: 2*Rw + pin OD + 2*4)' : ''}`);
-      b.summary.push(`${Zw} holes: dia ${fix(holeD)} mm (${standoff ? `${thread.label} screw clearance` : 'solid pin OD'} + ${fix(o.pinHoleClearance)}) on radius ${fix(d.Rw)} mm`);
+      b.summary.push(`${Zw} holes: dia ${fix(holeD)} mm (${standoff ? `${thread.label} screw clearance, ISO 273 fine` : `solid pin OD + ${fix(o.pinHoleClearance)}`}) on radius ${fix(d.Rw)} mm`);
+      if (standoff) b.summary.push(`Output plate: recess the ${Zw} standoffs in pockets of their OD (${fix(inputs.innerPin.od)} mm, about ${fix(depth, 2)} mm deep; not drawn, mill them)`);
       if (o.outputCentreHole) b.summary.push(`Centre hole: dia ${fix(o.outputCentreDia)} mm`);
       if (outlineD / 2 < d.Rw + holeD / 2 + 0.5) b.warnings.push('Output plate: the outline leaves under 0.5 mm of material outside the holes.');
       if (o.outputCentreHole && o.outputCentreDia / 2 > d.Rw - holeD / 2 - 0.5) b.warnings.push('Output plate: the centre hole runs into the pin holes. Make it smaller.');
       b.notes([
         `${PART_META.outputPlate.title.toUpperCase()}  ${label}  make 2 (output plate + tie plate, same hole pattern)`,
-        `Outline dia ${fix(outlineD)}${o.plateOutlineDia == null ? ' (auto)' : ''}`,
-        `${Zw} holes dia ${fix(holeD)} on R ${fix(d.Rw)}  (${standoff ? `${thread.label} screw in standoff` : `solid pin OD ${fix(2 * inputs.rw)}`} + ${fix(o.pinHoleClearance)})`,
-        o.outputCentreHole ? `Centre hole dia ${fix(o.outputCentreDia)}` : 'No centre hole',
+        `Outline dia ${len(outlineD)}${o.plateOutlineDia == null ? ' (auto)' : ''}`,
+        `${Zw} holes dia ${len(holeD)} on R ${len(d.Rw)}  (${standoff ? `${thread.label} screw clearance, ISO 273 fine` : `solid pin OD ${len(2 * inputs.rw)} + ${len(o.pinHoleClearance)}`})`,
+        ...(standoff ? [
+          `Output plate: recess the standoffs in pockets of their OD ${len(inputs.innerPin.od)} (a close locating fit), about ${len(depth, 2)} deep,`,
+          'centred on these holes (milled, not drawn). Tie plate: the holes only.',
+        ] : []),
+        o.outputCentreHole ? `Centre hole dia ${len(o.outputCentreDia)}` : 'No centre hole',
         `Hole angle 0 deg faces +x (disc hole 1 at theta 0)`,
+        `Units: ${U}`,
       ]);
       parts.push(b.finish('outputPlate', 2));
     }
 
     // ---- cam
     {
-      const b = new PartBuilder('CAM');
+      const b = new PartBuilder('CAM', PART_META.cam.title);
       const bb = bearingBoreFor(inputs);
       const bore = o.bearingBore ?? bb.bore ?? Math.round(inputs.Db * 0.5);
       if (o.bearingBore == null && bb.bore == null) {
@@ -700,8 +810,8 @@ export function buildParts(
       for (let k = 0; k < n; k++) {
         const ox = k * pitch;
         const sign = k % 2 === 0 ? 1 : -1;
-        b.circle(ox, 0, o.shaftDia / 2);
-        b.circle(ox + sign * e, 0, bore / 2);
+        b.circle(ox, 0, o.shaftDia / 2, 'the shaft hole');
+        b.circle(ox + sign * e, 0, bore / 2, 'the cam outside (bearing ID)');
         // eccentricity marker on the NOTES layer
         b.line(ox, 0, ox + sign * e, 0);
         b.line(ox - 1, 0, ox + 1, 0);
@@ -709,64 +819,71 @@ export function buildParts(
       }
       b.summary.push(`Cam outside diameter ${fix(bore)} mm (= bearing ID${o.bearingBore == null ? `, ${bb.name}` : ''}) offset ${fix(e, 3)} mm from the shaft hole`);
       b.summary.push(`Shaft hole dia ${fix(o.shaftDia)} mm`);
-      if (n === 2) b.summary.push('Second cam is 180 deg opposite the first');
+      if (n === 2) b.summary.push(`Second cam is 180 deg opposite the first${discB ? ' (cam 1 carries disc A, cam 2 disc B)' : ''}`);
       if (o.shaftDia / 2 + e >= bore / 2) b.warnings.push('Eccentric cam: the shaft hole breaks through the cam wall. Use a smaller shaft or a bigger bearing.');
       else if (bore / 2 - (o.shaftDia / 2 + e) < 1) b.warnings.push('Eccentric cam: under 1 mm of wall between the shaft hole and the cam outside.');
       b.notes([
         `${PART_META.cam.title.toUpperCase()}  ${label}  make ${n}${n === 2 ? ' (cam 2 is 180 deg from cam 1)' : ''}`,
-        `Cam OD ${fix(bore)} (bearing ID)  e ${fix(e, 3)}  shaft hole dia ${fix(o.shaftDia)}`,
-        n === 2 ? 'Left: cam 1 (offset +x). Right: cam 2 (offset -x)' : 'Offset is toward +x from the shaft hole',
-        `Bearing ${inputs.bearing.name}: ID ${fix(bore)} OD ${fix(inputs.Db)} (disc bore)`,
+        `Cam OD ${len(bore)} (bearing ID)  e ${len(e, 3)}  shaft hole dia ${len(o.shaftDia)}`,
+        n === 2
+          ? (discB ? 'Left: cam 1 for disc A (offset +x). Right: cam 2 for disc B (offset -x)' : 'Left: cam 1 (offset +x). Right: cam 2 (offset -x)')
+          : 'Offset is toward +x from the shaft hole',
+        `Bearing ${inputs.bearing.name}: ID ${len(bore)} OD ${len(inputs.Db)} (disc bore)`,
         'Add a set screw or key as your shaft needs',
+        `Units: ${U}`,
       ]);
       parts.push(b.finish('cam', n));
     }
 
     // ---- pins
     {
-      const b = new PartBuilder('PINS');
+      const b = new PartBuilder('PINS', PART_META.pins.title);
       const boltBushing = inputs.outerPin.construction === 'boltBushing';
       const standoff = inputs.innerPin.construction === 'standoff';
       const thread = standoffThread(inputs.innerPin.bore, inputs.innerPin.od);
-      const items: { tag: string; od: number; id: number | null; text: string }[] = [];
+      type Fmt = (v: number, dp?: number) => string;
+      const mm: Fmt = (v, dp = 2) => fix(v, dp);
+      // each line in the file's unit (notes) and in mm (summary)
+      const items: { tag: string; od: number; id: number | null; text: string; sum: string }[] = [];
+      const item = (od: number, id: number | null, f: (L: Fmt) => string) => {
+        const tag = String(items.length + 1);
+        items.push({ tag, od, id, text: `${tag}  ${f(len)}`, sum: f(mm) });
+      };
       if (inputs.outerPin.construction === 'integral') {
         // no outer pins: the teeth are part of the housing
       } else if (inputs.outerPin.construction === 'shoulderBolt') {
         const sb = shoulderBoltFor(rr);
-        const band = sb ? ` (${fix(2 * rr + sb.lower, 3)} to ${fix(2 * rr + sb.upper, 3)})` : '';
-        items.push({ tag: '1', od: 2 * rr, id: null, text: `1  Shoulder bolt: shoulder dia ${fix(2 * rr, 3)}${band}  thread ${sb ? sb.thread : '?'}  ground shoulder, no bushing  shoulder span ${fix(d.span, 3)} between plates plus plate engagement  make ${Zp}` });
+        item(2 * rr, null, (L) => `Shoulder bolt: shoulder dia ${L(2 * rr, 3)}${sb ? ` (${L(2 * rr + sb.lower, 3)} to ${L(2 * rr + sb.upper, 3)})` : ''}  thread ${sb ? sb.thread : '?'}  ground shoulder, no bushing  shoulder span ${L(d.span, 3)} between plates plus plate engagement  make ${Zp}`);
       } else if (inputs.outerPin.construction === 'standoff') {
         const so = outerStandoffFor(rr, inputs.outerPin.standoffId);
         const sm = STANDOFF_MATERIAL_LABEL[outerStandoffSpecOf(inputs.outerPin).standoffMaterial];
         const bore = outerStandoffBore(rr, inputs.outerPin.standoffId);
-        items.push({ tag: '1', od: 2 * rr, id: bore, text: `1  Outer standoff (round, female-female): OD ${fix(2 * rr, 3)}  ${so ? `${so.thread} tap (bore ${fix(bore, 3)})` : `bore ${fix(bore, 3)} assumed`}  ${sm}  length = plate spacing  no bushing  make ${Zp}` });
+        item(2 * rr, bore, (L) => `Outer standoff (round, female-female): OD ${L(2 * rr, 3)}  ${so ? `${so.thread} tap (bore ${L(bore, 3)})` : `bore ${L(bore, 3)} assumed`}  ${sm}  length = plate spacing  no bushing  make ${Zp}`);
       } else if (boltBushing) {
-        const bushId = inputs.outerPin.shankDia + o.pinHoleClearance;
-        items.push({ tag: '1', od: 2 * rr, id: bushId, text: `1  Outer bushing: OD ${fix(2 * rr)}  ID ${fix(bushId)} (shank + ${fix(o.pinHoleClearance)})  disc stack ${fix(inputs.discs * inputs.L + (inputs.discs - 1) * inputs.gap, 2)}  make ${Zp}` });
-        items.push({ tag: '2', od: inputs.outerPin.shankDia, id: null, text: `2  Bolt shank (section): dia ${fix(inputs.outerPin.shankDia)}  span ${fix(d.span, 3)} between plates  make ${Zp}` });
+        // the bushing runs on its bolt with the bushing play (radial), so its bore is the shank + 2 x that play
+        const bushId = inputs.outerPin.shankDia + tc.bushingBoreClearance;
+        item(2 * rr, bushId, (L) => `Outer bushing: OD ${L(2 * rr)}  ID ${L(bushId, 3)} (shank + ${L(tc.bushingBoreClearance, 3)} = 2 x bushing play)  disc stack ${L(inputs.discs * inputs.L + (inputs.discs - 1) * inputs.gap, 2)}  make ${Zp}`);
+        item(inputs.outerPin.shankDia, null, (L) => `Bolt shank (section): dia ${L(inputs.outerPin.shankDia)}  span ${L(d.span, 3)} between plates  make ${Zp}`);
       } else {
-        items.push({ tag: '1', od: 2 * rr, id: null, text: `1  Outer pin (solid): OD ${fix(2 * rr)}  span ${fix(d.span, 3)} between plates plus plate engagement  make ${Zp}` });
+        item(2 * rr, null, (L) => `Outer pin (solid): OD ${L(2 * rr)}  span ${L(d.span, 3)} between plates plus plate engagement  make ${Zp}`);
       }
-      if (standoff) {
-        items.push({ tag: String(items.length + 1), od: inputs.innerPin.od, id: inputs.innerPin.bore, text: `${items.length + 1}  Inner standoff: OD ${fix(inputs.innerPin.od)}  bore ${fix(inputs.innerPin.bore)} (${thread.label} tap)  make ${Zw}` });
-      } else {
-        items.push({ tag: String(items.length + 1), od: 2 * inputs.rw, id: null, text: `${items.length + 1}  Inner pin (solid): OD ${fix(2 * inputs.rw)}  make ${Zw}` });
-      }
+      if (standoff) item(inputs.innerPin.od, inputs.innerPin.bore, (L) => `Inner standoff: OD ${L(inputs.innerPin.od)}  bore ${L(inputs.innerPin.bore)} (${thread.label} tap)  make ${Zw}`);
+      else item(2 * inputs.rw, null, (L) => `Inner pin (solid): OD ${L(2 * inputs.rw)}  make ${Zw}`);
       let x = 0;
       for (const it of items) {
         const cx = x + it.od / 2;
-        b.circle(cx, 0, it.od / 2);
+        b.circle(cx, 0, it.od / 2, `pin section ${it.tag}`);
         if (it.id && it.id > 0) {
-          if (it.id < it.od) b.circle(cx, 0, it.id / 2);
+          if (it.id < it.od) b.circle(cx, 0, it.id / 2, `the bore of pin section ${it.tag}`);
           else b.warnings.push(`Pin section ${it.tag}: the bore (${fix(it.id)} mm) is not smaller than the outside diameter.`);
         }
         // short number tag under each circle
         b.text(cx - NOTE_H * 0.4, -it.od / 2 - NOTE_GAP, it.tag);
-        b.summary.push(it.text.replace(/^\d+ {2}/, ''));
+        b.summary.push(it.sum);
         x += it.od + 8;
       }
       // the legend sits one text row below the number tags
-      b.notes([`${PART_META.pins.title.toUpperCase()}  ${label}  cross-sections (the pins are bought or turned, these are for reference)`, ...items.map((it) => it.text)], NOTE_LINE);
+      b.notes([`${PART_META.pins.title.toUpperCase()}  ${label}  cross-sections (the pins are bought or turned, these are for reference)`, ...items.map((it) => it.text), `Units: ${U}`], NOTE_LINE);
       parts.push(b.finish('pins', (inputs.outerPin.construction === 'integral' ? 0 : Zp) + Zw));
     }
 
@@ -785,11 +902,16 @@ export function buildParts(
         Zp, Zc, D: inputs.D, e, rr, Rp, Rw: d.Rw, dh: d.dh, housingOD: d.housingOD, discs: inputs.discs,
         ringRoot: ig ? ig.Rh : null, ringPointCount: ig ? ringPts : null,
         profileOffset: off, pointsPerLobe: ppl, pointCount: prof.points.length, chordError: prof.chordError, minLobeRadius: prof.minLobeRadius,
+        secondDisc: second, screwHole,
       },
       tag,
       label,
+      units: o.units,
+      source: { inputs, options: { ...optionsIn } },
     };
   } catch (err) {
+    // a feature that cannot be drawn is a clear input problem, not a crash
+    if (err instanceof DxfPartError) return fail([err.message]);
     return fail([`DXF export failed: ${err instanceof Error ? err.message : String(err)}`]);
   }
 }
@@ -857,14 +979,23 @@ export interface BuiltDxf {
   warnings: string[];
 }
 
-/** The DXF text for one part, or for every part on one sheet. Throws only if `res.ok` is false. */
-export function buildDxf(res: PartsResult, target: ExportTarget, optionsIn: Partial<ExportOptions> = {}): BuiltDxf {
-  if (!res.ok) throw new Error(res.errors[0] ?? 'Nothing to export');
+/**
+ * The DXF text for one part, or for every part on one sheet. Throws only if `res.ok` is false (or the part is not in it).
+ * The notes are written in the unit the parts were built for: for another unit the parts are rebuilt from `res.source`.
+ */
+export function buildDxf(resIn: PartsResult, target: ExportTarget, optionsIn: Partial<ExportOptions> = {}): BuiltDxf {
+  if (!resIn.ok) throw new Error(resIn.errors[0] ?? 'Nothing to export');
   const o = normalizeExportOptions({ ...DEFAULT_EXPORT_OPTIONS, ...optionsIn });
+  const res = resIn.units !== o.units && resIn.source
+    ? buildParts(resIn.source.inputs, { ...resIn.source.options, units: o.units }, resIn.label)
+    : resIn;
+  if (!res.ok) throw new Error(res.errors[0] ?? 'Nothing to export');
   const sel = target === 'all' ? res.parts : res.parts.filter((p) => p.id === target);
+  if (!sel.length) throw new Error(`There is no ${target} part in this export`);
   const info = res.info;
+  const L = (v: number, dp = 2) => (o.units === 'in' ? fix(v / IN_MM, Math.min(6, dp + 2)) : fix(v, dp));
   const title = target === 'all' && info
-    ? `CYCLOIDAL GEARBOX ${res.label}: all parts  Zp ${info.Zp}  Zc ${info.Zc}  D ${fix(info.D)}  e ${fix(info.e, 3)}  rr ${fix(info.rr, 3)}  units ${o.units}`
+    ? `CYCLOIDAL GEARBOX ${res.label}: all parts  Zp ${info.Zp}  Zc ${info.Zc}  D ${L(info.D)}  e ${L(info.e, 3)}  rr ${L(info.rr, 3)}  units ${o.units}`
     : undefined;
   const entities = layoutParts(sel, title);
   const text = writeDxf(entities, { units: o.units, layers: EXPORT_LAYERS });

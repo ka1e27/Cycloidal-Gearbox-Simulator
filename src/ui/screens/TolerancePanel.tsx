@@ -10,7 +10,7 @@ import {
   type Fix, type GearboxInputs, type GearboxResult, type ProcessId, type ToleranceSpec, type ToleranceTerm,
 } from '../../calc';
 import { NumberField } from '../components/NumberField';
-import { Advanced, Button, DataTable, FieldRow, Notice, ProgressBar, Segmented, SelectField, Switch } from '../components/primitives';
+import { Advanced, Button, DataTable, FieldRow, Notice, ProgressBar, ResponsiveTable, Segmented, SelectField, Switch } from '../components/primitives';
 import { InfoTip } from '../components/InfoTip';
 import { HELP } from '../help';
 import { DASH, fixed, num } from '../format';
@@ -45,8 +45,8 @@ const CLEARANCES: FieldDef[] = [
   { k: 'innerHoleClearance', label: 'Inner hole clearance', symbol: 'Δh', help: 'tolInnerHoleClearance', note: 'Diametral; the DXF inner holes use it' },
 ];
 const PLAYS: FieldDef[] = [
-  { k: 'bushingPlay', label: 'Bushing play', help: 'tolBushingPlay', note: 'Radial, bushing on its bolt' },
-  { k: 'holePlay', label: 'Bolt hole play', help: 'tolHolePlay', note: 'Radial; the DXF pin hole clearance is twice this' },
+  { k: 'bushingPlay', label: 'Bushing play', help: 'tolBushingPlay', note: 'Radial, bushing on its bolt (always adds room); the DXF bushing bore is the shank + twice this' },
+  { k: 'holePlay', label: 'Bolt hole play', help: 'tolHolePlay', note: 'Radial. A clamped bolt can sit anywhere in its hole, so this scatters the pin positions both ways (it can also take room away); the DXF pin hole clearance is twice this' },
   { k: 'bearingClearance', label: 'Bearing clearance', symbol: 'c_b', help: 'tolBearingClearance', note: 'Radial internal clearance of the eccentric bearing' },
 ];
 const ERRORS: FieldDef[] = [
@@ -137,7 +137,7 @@ export function ToleranceView({ slot, eff, result, index, tol }: {
   const fitNote = (
     <span className="tol-fit">
       {u.text(`Fitted clearances: profile worst case ${mm3(worstFit.profileClearance)} mm${statFit ? ` · ${pctT(spec.bindTarget)}: ${mm3(statFit.profileClearance)} mm` : ''}; inner holes worst case ${mm3(worstFit.innerHoleClearance)} mm${statFit ? ` · ${pctT(spec.bindTarget)}: ${mm3(statFit.innerHoleClearance)} mm` : ''}.`)}{' '}
-      {u.text(`Worst case = the stack rounded up to 0.005 mm, so no build can bind: profile ${why} = ${mm3(st.profile)} mm; inner holes 2 × (hole position ${mm3(spec.innerHolePosition)} + pin diameter ${mm3(spec.innerPinDiaTol / 2)} + eccentricity ${mm3(spec.eccError)}).`)}
+      {u.text(`Worst case = the stack rounded up to 0.005 mm, so no build can bind: profile stack = ${why} = ${mm3(st.profile)} mm; inner holes 2 × (hole position ${mm3(spec.innerHolePosition)} + pin diameter ${mm3(spec.innerPinDiaTol / 2)} + eccentricity ${mm3(spec.eccError)}).`)}
       {statistical && ` Statistical = the smallest value (0.005 mm steps) at which at most ${pctT(spec.bindTarget)} of ${statFit?.trials ?? fitTrialsFor(spec.bindTarget)} random builds bind${statFitJob.fitting ? ': fitting…' : statFit ? ` (fit ${Math.round(statFit.elapsedMs)} ms)` : ': computing…'}.`}
       {!proc && fit && (Math.abs(fit.profileClearance - spec.profileClearance) > 1e-9 || Math.abs(fit.innerHoleClearance - spec.innerHoleClearance) > 1e-9) && (
         <> <button type="button" className="linkish" onClick={() => set({ profileClearance: fit.profileClearance, innerHoleClearance: fit.innerHoleClearance })}>Use the fitted clearances</button></>
@@ -182,7 +182,7 @@ export function ToleranceView({ slot, eff, result, index, tol }: {
 
       <h4 className="subgroup-h">Clearances (on purpose)</h4>
       {shown(CLEARANCES).map(field)}
-      {shown(PLAYS).length > 0 && <h4 className="subgroup-h">Play (only adds room)</h4>}
+      {shown(PLAYS).length > 0 && <h4 className="subgroup-h">Play and hole fit</h4>}
       {shown(PLAYS).map(field)}
       <h4 className="subgroup-h">Machining errors (±, random)</h4>
       {shown(ERRORS).map((d) => (integral && d.k === 'profileError'
@@ -347,8 +347,8 @@ function ToleranceResults({ slot, eff, result, tol, lever, u, onUseKc, onClearan
 
       {r.sensitivity && (
         <Advanced label="What drives it (sensitivity)">
-          <SensList title="Backlash (worst case, one term at a time)" items={r.sensitivity.backlash} fmt={(v) => arcmin(v)} />
-          <SensList title="Kc spread (variance, one term at a time)" items={r.sensitivity.kc} />
+          <SensList title="Share of the worst-case backlash (each term alone, clearances included; not a variance)" items={r.sensitivity.backlash} fmt={(v) => arcmin(v)} />
+          <SensList title="Share of the Kc variance (each random term alone)" items={r.sensitivity.kc} />
         </Advanced>
       )}
       <span className="visually-hidden">{slot}</span>
@@ -412,7 +412,7 @@ export function ArmSlopCard() {
   const joints = state.arm.joints;
   return (
     <div className="tol-arm">
-      <table className="rtable tol-arm-table">
+      <ResponsiveTable threshold={400} className="tol-arm-table">
         <thead>
           <tr><th scope="col">Joint</th><th scope="col">Lever</th><th scope="col">Backlash p95</th><th scope="col">Twist</th><th scope="col">Tip</th></tr>
         </thead>
@@ -443,7 +443,7 @@ export function ArmSlopCard() {
             );
           })}
         </tbody>
-      </table>
+      </ResponsiveTable>
       <DataTable columns={1} rows={[
         { label: 'Arm total, worst case (sum)', value: slop.counted ? u.fu('length', slop.sum, { dp: u.prefs.length === 'in' ? 2 : 3 }) : DASH, note: `${slop.counted} gearbox joint${slop.counted === 1 ? '' : 's'} counted` },
         { label: 'Arm total, RSS', value: slop.counted ? u.fu('length', slop.rss, { dp: u.prefs.length === 'in' ? 2 : 3 }) : DASH, note: 'root-sum-square: the likely spread when the joints are independent' },

@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   ARCMIN_PER_RAD, PRESETS, SPEC_STEEL, analyzeTolerance, armTipLevers, armTipSlop, checkGearbox, clearToleranceKc,
   defaultArmInputs, defaultToleranceSpec, deriveGeometry, feasibleTranslation, freeRotation, getToleranceKc,
-  hertzLineApproach, innerFreeRotation, loadShare, materialProps, matchProcess, normalizeGearboxInputs,
+  hertzLineApproach, innerFreeRotation, loadShare, materialProps, matchProcess, normalizeGearboxInputs, migrateOldTrialsDefault,
+  migrateOldTrialsDefaults, shiftedRingGaps, makeRng, quantile, ceilStep, discShareOf, dxfClearancesOf, dxfToleranceErrors,
   normalizeToleranceSpec, pinStiffness, processSpec, fittedClearances, REAMED_HOLE_PLAY, fitClearances, statisticalFitFor, fitTrialsFor, resolveKc, setToleranceKc, suggestFixes, tighterProcesses,
   toleranceGeometryAt, toleranceKey, toleranceOf, validateToleranceSpec, withTolerance, type GearboxInputs,
   type ToleranceSpec,
@@ -406,7 +407,9 @@ describe('use tolerance Kc in the checks', () => {
   });
 
   it('the fix engine holds the tolerance Kc and offers a tighter process', () => {
-    const inp: GearboxInputs = { ...J3, tolerance: processSpec('waterjet'), useToleranceKc: true };
+    // reamed holes: then the process errors, not the hole play, set the spread of the pin gaps (over a full turn the
+    // 0.1 mm hole play of plain clearance holes dominates Kc so much that a better process hardly helps)
+    const inp: GearboxInputs = { ...J3, tolerance: processSpec('waterjet', { holePlay: REAMED_HOLE_PLAY }), useToleranceKc: true };
     const a = analyzeTolerance(inp, { trials: 100, sensitivity: false });
     const kc = { Kc: a.kc.strength.p95, KcLife: a.kc.life.p95 };
     const rep = suggestFixes(inp, { toleranceKc: kc, processTrials: 60 });
@@ -457,9 +460,21 @@ describe('statistical clearance fit', () => {
     expect(normalizeToleranceSpec({ fitMode: 'odd' }).fitMode).toBe('worst');
     expect(validateToleranceSpec({ ...defaultToleranceSpec(), bindTarget: 0.5 }).bindTarget).toBeTruthy();
     expect(validateToleranceSpec({ ...defaultToleranceSpec(), bindTarget: 0.001 }).bindTarget).toBeUndefined();
-    // the old default 400 trials moves to 1000; a typed value is kept
-    expect(normalizeToleranceSpec({ mcTrials: 400 }).mcTrials).toBe(1000);
+    // every read keeps the typed count, 400 included; the old 400 default moves once, in migrateOldTrialsDefault
+    expect(normalizeToleranceSpec({ mcTrials: 400 }).mcTrials).toBe(400);
     expect(normalizeToleranceSpec({ mcTrials: 300 }).mcTrials).toBe(300);
+    const typed = withTolerance(J3, { mcTrials: 400 });
+    expect(toleranceOf(typed).mcTrials).toBe(400);
+    expect(analyzeTolerance(typed, { sensitivity: false, trials: undefined }).trials).toBe(400);
+    const migrated = migrateOldTrialsDefault(typed);
+    expect(migrated.tolerance!.mcTrials).toBe(1000);
+    expect(migrateOldTrialsDefault(migrated)).toBe(migrated); // nothing left to move
+    expect(migrateOldTrialsDefault(J3)).toBe(J3); // no spec: left missing
+    const sess = { J2: withTolerance(J2, { mcTrials: 300 }), J3: typed };
+    const ms = migrateOldTrialsDefaults(sess);
+    expect(ms.J3.tolerance!.mcTrials).toBe(1000);
+    expect(ms.J2).toBe(sess.J2);
+    expect(migrateOldTrialsDefaults({ J2: sess.J2 })).toEqual({ J2: sess.J2 });
   });
 
   it('uses its own sample size: 50 / target builds, 2000..25000', () => {
@@ -530,5 +545,173 @@ describe('statistical clearance fit', () => {
     expect(matchProcess({ ...fitted, profileClearance: fitted.profileClearance + 0.01 }, false, f)).toBeNull();
     // worst mode: the statistical values are custom
     expect(matchProcess({ ...fitted, fitMode: 'worst' })).toBeNull();
+  });
+});
+
+describe('a full input turn: every alignment of the pin and hole errors', () => {
+  const TWO_PI = 2 * Math.PI;
+  /** A copy of drawBuild's draw order (tolerance.ts), so the same builds can be evaluated another way. */
+  function drawBuild(Zp: number, Zw: number, t: ToleranceSpec, rnd: () => number) {
+    const U = (h: number) => (2 * rnd() - 1) * h;
+    const de = U(t.eccError);
+    const base = new Float64Array(Zp), dx = new Float64Array(Zp), dy = new Float64Array(Zp);
+    for (let i = 0; i < Zp; i++) {
+      const r = t.pinPosition * Math.sqrt(rnd()), ph = TWO_PI * rnd();
+      const rh = t.holePlay * Math.sqrt(rnd()), phh = TWO_PI * rnd();
+      dx[i] = r * Math.cos(ph) + rh * Math.cos(phh); dy[i] = r * Math.sin(ph) + rh * Math.sin(phh);
+      base[i] = t.profileClearance + rnd() * t.bushingPlay + U(t.profileError) - U(t.pinDiaTol / 2);
+    }
+    const ibase = new Float64Array(Zw), px = new Float64Array(Zw), py = new Float64Array(Zw);
+    for (let k = 0; k < Zw; k++) {
+      const r = t.innerHolePosition * Math.sqrt(rnd()), ph = TWO_PI * rnd();
+      px[k] = r * Math.cos(ph); py[k] = r * Math.sin(ph);
+      ibase[k] = t.innerHoleClearance / 2 - U(t.innerPinDiaTol / 2);
+    }
+    return { de, base, dx, dy, ibase, px, py };
+  }
+  /** The 24 x Zp input angles of a whole turn, pin-indexed geometry (no shifting). */
+  const turnOf = (inp: GearboxInputs) => {
+    const Rp = deriveGeometry(inp).Rp, pitch = TWO_PI / inp.Zp;
+    return Array.from({ length: 24 * inp.Zp }, (_, j) => toleranceGeometryAt(inp.Zp, Rp, inp.e, inp.rr, inp.Zw, pitch * Math.floor(j / 24) + (pitch * (j % 24)) / 24));
+  };
+
+  it('shiftedRingGaps: the draws of pin j + m on the one-pitch geometry are the gaps at theta + m pitch', () => {
+    const rnd = makeRng(5);
+    const Zp = J3.Zp, Rp = J3.D / 2, pitch = TWO_PI / Zp;
+    const base = Float64Array.from({ length: Zp }, () => 0.1 * rnd());
+    const dx = Float64Array.from({ length: Zp }, () => 0.05 * (rnd() - 0.5)), dy = Float64Array.from({ length: Zp }, () => 0.05 * (rnd() - 0.5));
+    const de = 0.01 * (rnd() - 0.5);
+    for (const th of [0, 0.07, 0.31]) {
+      const g0 = toleranceGeometryAt(Zp, Rp, J3.e, J3.rr, J3.Zw, th);
+      for (const m of [0, 1, 5, 17]) {
+        const gm = toleranceGeometryAt(Zp, Rp, J3.e, J3.rr, J3.Zw, th + m * pitch);
+        const out = shiftedRingGaps(base, dx, dy, de, 0, g0, m, new Float64Array(Zp));
+        for (let j = 0; j < Zp; j++) {
+          const i = (j + m) % Zp;
+          const direct = base[i] - (dx[i] * gm.nx[i] + dy[i] * gm.ny[i]) - de * gm.nu[i];
+          expect(out[j]).toBeCloseTo(direct, 12);
+          expect(g0.arm[j]).toBeCloseTo(gm.arm[i], 9); // the same lever arm: pin i plays slot j
+        }
+      }
+    }
+  });
+
+  it('the Monte Carlo gives the same binding, Kc and backlash as a direct evaluation of the same builds over the whole turn', () => {
+    const cases: [GearboxInputs, number, boolean][] = [
+      [{ ...J3, tolerance: fitClearances(J3, processSpec('mill', { keep: { fitMode: 'statistical', bindTarget: 0.01 } })) }, 250, false],
+      [{ ...J3, tolerance: { ...processSpec('waterjet'), profileClearance: 0.2, innerHoleClearance: 0.15 } }, 150, false],
+      [J2, 30, true],
+    ];
+    for (const [inp, trials, withBacklash] of cases) {
+      const spec = toleranceOf(inp);
+      const a = analyzeTolerance(inp, { trials, sensitivity: false });
+      const turn = turnOf(inp);
+      const kcTurn = turn.filter((_, j) => j % 3 === 0); // 8 per pitch
+      const Rw = deriveGeometry(inp).Rw;
+      const share = discShareOf(inp.discs, inp.discShare);
+      const rnd = makeRng(spec.seed);
+      let ringB = 0, innB = 0;
+      const kcs: number[] = [], bls: number[] = [];
+      const gap = new Float64Array(inp.Zp), gi = new Float64Array(inp.Zw);
+      for (let n = 0; n < trials; n++) {
+        const d = drawBuild(inp.Zp, inp.Zw, spec, rnd);
+        const gapsAt = (gm: (typeof turn)[number]) => {
+          for (let i = 0; i < inp.Zp; i++) gap[i] = d.base[i] - (d.dx[i] * gm.nx[i] + d.dy[i] * gm.ny[i]) - d.de * gm.nu[i];
+          return gap;
+        };
+        const rb = turn.some((gm) => !feasibleTranslation(gm.nx, gm.ny, Array.from(gapsAt(gm), (x) => -x), spec.bearingClearance));
+        // inner holes over a turn: p . u reaches -|p|
+        const ib = Array.from(d.ibase).some((b, k) => b + d.de - Math.hypot(d.px[k], d.py[k]) < 0);
+        ringB += +rb; innB += +ib;
+        if (rb || ib) continue;
+        kcs.push(Math.max(...kcTurn.map((gm) => loadShare(gm.arm, gapsAt(gm), a.stiffness.strength.k, 1000 * inp.Tdes * share).Kc)));
+        if (withBacklash) {
+          let best = 0;
+          for (const gm of turn) {
+            const fr = freeRotation(gm.arm, gm.nx, gm.ny, gapsAt(gm), spec.bearingClearance);
+            for (let k = 0; k < inp.Zw; k++) gi[k] = d.ibase[k] + d.de + (d.px[k] * gm.ux + d.py[k] * gm.uy);
+            const ir = innerFreeRotation(gm.tu, gi, Rw);
+            best = Math.max(best, fr.plus + fr.minus + ir.plus + ir.minus);
+          }
+          bls.push(best);
+        }
+      }
+      expect(a.binding.interferenceProb).toBeCloseTo(ringB / trials, 12);
+      expect(a.binding.innerInterferenceProb).toBeCloseTo(innB / trials, 12);
+      expect(a.freeBuilds).toBe(kcs.length);
+      if (!a.statsShown) continue; // most builds bind: no statistics (NaN by design)
+      expect(a.kc.strength.p95).toBeCloseTo(quantile(kcs, 0.95), 9);
+      expect(a.kc.strength.p50).toBeCloseTo(quantile(kcs, 0.5), 9);
+      if (withBacklash) {
+        // the branch-and-bound backlash is exact to the bisection tolerance
+        expect(Math.abs(a.backlash.mc.p95 - quantile(bls, 0.95))).toBeLessThan(5e-8);
+        expect(Math.abs(a.backlash.mc.p50 - quantile(bls, 0.5))).toBeLessThan(5e-8);
+      }
+    }
+  });
+
+  it('inner holes: the binding share is the closed-form one of a whole turn', () => {
+    // only the hole position (radius 0.05 mm) and Dh/2 = 0.045 mm: a hole binds when |p| > 0.045, P = 1 - 0.9^2 per hole
+    const spec = only({ innerHolePosition: 0.05, innerHoleClearance: 0.09, profileClearance: 0.5 });
+    const a = analyzeTolerance({ ...J3, tolerance: spec }, { trials: 1000, sensitivity: false });
+    const want = 1 - Math.pow(0.81, J3.Zw);
+    expect(a.binding.innerInterferenceProb).toBeGreaterThan(want - 0.05);
+    expect(a.binding.innerInterferenceProb).toBeLessThan(want + 0.05);
+    expect(a.binding.interferenceProb).toBe(0);
+  });
+
+  it('the statistical fit is the brute-force fit over the whole turn', () => {
+    const spec = processSpec('mill', { keep: { fitMode: 'statistical', bindTarget: 0.05 } });
+    const N = 200;
+    const f = statisticalFitFor(J3, spec, { trials: N });
+    const turn = turnOf(J3);
+    const rnd = makeRng(spec.seed);
+    const z = { ...spec, profileClearance: 0, innerHoleClearance: 0 };
+    const c = spec.bearingClearance;
+    const needR: number[] = [], needI: number[] = [];
+    const gap = new Float64Array(J3.Zp);
+    for (let n = 0; n < N; n++) {
+      const d = drawBuild(J3.Zp, J3.Zw, z, rnd);
+      needI.push(2 * Math.max(0, ...Array.from(d.ibase, (b, k) => -(b + d.de - Math.hypot(d.px[k], d.py[k])))));
+      let need = 0;
+      for (const gm of turn) {
+        for (let i = 0; i < J3.Zp; i++) gap[i] = d.base[i] - (d.dx[i] * gm.nx[i] + d.dy[i] * gm.ny[i]) - d.de * gm.nu[i];
+        const fits = (cl: number) => feasibleTranslation(gm.nx, gm.ny, Array.from(gap, (x) => -(x + cl)), c);
+        const v = Math.max(0, ...Array.from(gap, (x) => -x));
+        if (v <= need || fits(need)) continue;
+        let lo = need, hi = v;
+        while (hi - lo > 1e-6) { const mid = 0.5 * (lo + hi); if (fits(mid)) hi = mid; else lo = mid; }
+        need = hi;
+      }
+      needR.push(need);
+    }
+    const allowed = Math.floor(0.05 * N);
+    const at = (arr: number[]) => ceilStep([...arr].sort((x, y) => y - x)[allowed]);
+    expect(f.profileClearance).toBeCloseTo(Math.min(at(needR), processSpec('mill').profileClearance), 9);
+    expect(f.innerHoleClearance).toBeCloseTo(Math.min(at(needI), processSpec('mill').innerHoleClearance), 9);
+    expect(f.ringProb).toBeCloseTo(needR.filter((x) => x > f.profileClearance + 1e-9).length / N, 9);
+  });
+
+  it('the default analyses after the change (J3 / J2, CNC mill, plain clearance holes)', () => {
+    // a full turn sees every pin alignment, so the per-build max is larger than over one pitch
+    // (one pitch gave Kc p95 7.6 / 6.8 and backlash p95 75.6 / 51.9 arcmin)
+    const a = analyzeTolerance(J3, { sensitivity: false });
+    expect(a.kc.strength.p95).toBeGreaterThan(10.5);
+    expect(a.backlash.mcArcmin.p95).toBeGreaterThan(80);
+    expect(a.backlash.mc.p95).toBeLessThanOrEqual(a.backlash.worst.total + 1e-12);
+    const b = analyzeTolerance(J2, { sensitivity: false });
+    expect(b.kc.strength.p95).toBeGreaterThan(8);
+    expect(b.bindProb).toBe(0); // the worst-case fit still covers every build at every angle
+  });
+});
+
+describe('DXF clearances from the spec', () => {
+  it('bushing bore = 2 x bushing play; unusable clearances are reported', () => {
+    expect(dxfClearancesOf(withTolerance(J3, { bushingPlay: 0.03, holePlay: 0.005 }))).toMatchObject({ bushingBoreClearance: 0.06, pinHoleClearance: 0.01 });
+    expect(dxfToleranceErrors(J3)).toEqual([]);
+    const bad = dxfToleranceErrors(withTolerance(J3, { profileClearance: -0.1, innerHoleClearance: 9 }));
+    expect(bad).toHaveLength(2);
+    expect(bad[0]).toMatch(/^Tolerances & backlash: Profile clearance must be >= 0 mm/);
+    expect(bad[1]).toMatch(/Inner hole clearance must be at most 5 mm/);
   });
 });

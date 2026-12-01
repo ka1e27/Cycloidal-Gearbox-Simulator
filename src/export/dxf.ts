@@ -138,6 +138,8 @@ export function translateEntities(entities: readonly DxfEntity[], dx: number, dy
 /** Colour per layer used by this app (ACI numbers). Anything else gets 7. */
 export const DEFAULT_LAYER_COLORS: Record<string, number> = {
   DISC: 5,
+  /** the second disc when it is a different part (two discs whose holes cannot line up on a copy) */
+  DISC_B: 150,
   HOUSING: 3,
   OUTPUT_PLATE: 4,
   CAM: 6,

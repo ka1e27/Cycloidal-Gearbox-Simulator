@@ -7,7 +7,7 @@ import { fixed } from '../format';
 import { HELP } from '../help';
 import { motorChip, rescaleEForZp } from '../motorUi';
 import type { AdvisorLockState } from '../advisorLocks';
-import type { Slot } from '../session';
+import { slotLabel, type Slot } from '../session';
 import { useStore } from '../store';
 import { FixChip } from '../components/FixChips';
 import { useApplyFix, useFixes } from '../fixes';
@@ -62,7 +62,7 @@ export function MotorCard({ slot, eff, inline }: { slot: Slot; eff: GearboxInput
       ? `Zp ${eff.Zp} → ${recZp} (${recZp - 1}:1) and e ${eText(eff.e)} → ${eText(r.e)}, K1 ${fixed(r.k1Before, 3)} → ${fixed(r.k1After, 3)}`
       : `Zp ${eff.Zp} → ${recZp} (${recZp - 1}:1)`;
     applyGearboxChange(slot, (g) => ({ ...g, Zp: recZp, ...(r && !r.unchanged ? { e: r.e } : {}) }),
-      u.text(`${joint.name.trim() || slot}: ${what}. D and everything else are unchanged; the checks recompute.`));
+      u.text(`${slotLabel(state.arm, slot)}: ${what}. D and everything else are unchanged; the checks recompute.`));
   };
 
   // the motor is too weak for this ratio: the fix engine's "use the recommended ratio" fix highlights the button

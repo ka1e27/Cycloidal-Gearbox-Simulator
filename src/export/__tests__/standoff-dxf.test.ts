@@ -64,7 +64,7 @@ describe('outer standoff housing plates', () => {
 
   it('pocket depth: 1/16" in an inch file, or the typed value', () => {
     const g = standoff(PRESETS.J2, 'so-m3');
-    expect(housingOf(g, { units: 'in' }).text).toContain('(0.0625 in) deep');
+    expect(housingOf(g, { units: 'in' }).text).toContain('x 0.0625 in deep'); // the notes of an inch file are in inches
     expect(housingOf(g, { standoffPocketDepth: 2 }).text).toContain('2.00 mm deep');
     expect(normalizeExportOptions({ standoffPocketDepth: 3 }).standoffPocketDepth).toBe(3);
     expect(normalizeExportOptions({ standoffPocketDepth: 'x' }).standoffPocketDepth).toBe(null);

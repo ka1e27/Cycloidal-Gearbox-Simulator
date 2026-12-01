@@ -2,12 +2,12 @@
 import { createElement, type ComponentType } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it } from 'vitest';
-import { adviseDesign, presetInputs, solveMinimumSize } from '../../calc';
+import { adviseDesign, applySolverSolution, checkGearbox, presetInputs, solveMinimumSize } from '../../calc';
 import { defaultSession, STORAGE_KEY, type Session } from '../session';
 import { IMPERIAL, METRIC, type UnitPrefs } from '../units';
 import { StoreProvider } from '../store';
 import { Alternatives, Hero } from '../screens/AdvisorScreen';
-import { Heat } from '../screens/SolverPanel';
+import { Heat, solverHousingOD } from '../screens/SolverPanel';
 
 const ALL: UnitPrefs = { length: 'in', mass: 'lb', force: 'lbf', torque: 'lbf·ft', stress: 'psi' };
 const g = globalThis as unknown as { window?: unknown };
@@ -92,5 +92,20 @@ describe('audit: solver heat map axis follows the length unit', () => {
       }
       expect(html).not.toMatch(/NaN|undefined|Infinity/);
     }
+  });
+});
+
+describe('audit: the solver card shows the real housing OD', () => {
+  it('pins: D + 2 rr + 2 wall; integral ring: 2 R_h + 2 wall (R_h grows with e)', () => {
+    const pins = presetInputs('J3');
+    const s = solveMinimumSize(pins);
+    expect(solverHousingOD(s, pins)).toBeCloseTo(s.minD! + 2 * pins.rr + 2 * pins.wall, 9);
+    const integral = { ...pins, outerPin: { ...pins.outerPin, construction: 'integral' as const } };
+    const si = solveMinimumSize(integral);
+    const want = checkGearbox(applySolverSolution(integral, si.minD!, si.bestE!)).derived.housingOD;
+    expect(solverHousingOD(si, integral)).toBeCloseTo(want, 6);
+    expect(solverHousingOD(si, integral)!).toBeLessThan(si.minD! + 2 * integral.rr + 2 * integral.wall);
+    expect(solverHousingOD(null, pins)).toBeNull();
+    expect(solverHousingOD(solveMinimumSize({ ...pins, Treq: 400, Tdes: 600 }), pins)).toBeNull();
   });
 });

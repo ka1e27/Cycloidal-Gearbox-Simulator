@@ -40,15 +40,19 @@ for a given numpy; fixture values are rounded to 9 significant digits, so the en
 1e-6 with ample margin. Keep `fixture.json` under 500 KB (cases: 90 random, 90 random and feasible, corners,
 K1 0.05 to 0.99, near-cusp pairs at rho_a = 0.3 mm +/- 0.1 %, undercuts, ligament exactly at t_min
 and +/- 1e-7 mm, utilization thresholds, 50 SPEC-extras cases with other materials, bolts, standoffs and bearings,
-the weaker-part contact cases, and 7 cases with the other two inner pin supports).
+the weaker-part contact cases, and 7 cases with the other two inner pin supports). Every case uses hardware the engine
+accepts (`hardware_ok`): the bolt shank smaller than its bushing (2 rr), the standoff smaller than its disc hole
+(2 rw + 2 e), and a manual disc share of at least 1 / discs. The two corners with 1 mm pin radii cannot take the script's
+M3 shank and 5 mm standoff, so they run with solid steel pins in group B ("corner (solid pins)").
 
 ## What is compared
 
-* Group A (301 cases): inputs the script can express (its hard-coded M3 shank 3.0, standoff 5/2.46, gap 0.5,
+* Group A (297 cases): inputs the script can express (its hard-coded M3 shank 3.0, standoff 5/2.46, gap 0.5,
   steel on 6061). Compared to the script: every unit value, every scaled number it prints, and its PASS/FAIL.
   The script's `check()` output is also parsed and asserted equal to the replicated formulas inside the generator.
-* Group B (50 cases): other gap, shank, standoff, yields, bearings, required life, disc share, disc and pin
-  materials (including solid pins and polymers). Compared to `spec_checks.py` only.
+* Group B (71 cases): other gap, shank, standoff, yields, bearings, required life, disc share, disc and pin
+  materials (including solid pins and polymers), the solid-pin corners, the weaker-part and inner-support cases.
+  Compared to `spec_checks.py` only.
 * Every case: all 11 checks (value, utilization, status), mass, housing OD, verdict, max utilization, the tied-standoff
   unit moments (bolted ring and pinned tips, `u.Mc` / `u.Mp`) and the SPEC heuristic tie value (cantilever / 2), which
   stays a reported number while the inner pin bending check uses the tied model.

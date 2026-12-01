@@ -16,12 +16,15 @@ export interface WorkerHost {
  */
 export function createWorkerHandler(host: WorkerHost) {
   const cancelled = new Set<number>();
+  /** Jobs being worked on. A cancel for any other id came after its job finished (messages arrive in order): dropped. */
+  const running = new Set<number>();
   return async function handle(msg: WorkerRequest): Promise<void> {
     if (msg.type === 'cancel') {
-      cancelled.add(msg.id);
+      if (running.has(msg.id)) cancelled.add(msg.id);
       return;
     }
     const id = msg.id;
+    running.add(id);
     try {
       if (msg.type === 'solve') {
         const result = await solveMinimumSizeAsync(msg.inputs, msg.options, {
@@ -55,6 +58,7 @@ export function createWorkerHandler(host: WorkerHost) {
       host.post({ type: 'error', id, message: err instanceof Error ? err.message : String(err) });
     } finally {
       cancelled.delete(id);
+      running.delete(id);
     }
   };
 }

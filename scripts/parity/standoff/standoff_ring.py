@@ -5,17 +5,20 @@ heuristic F*a/2. Uses brute-force FEM-free beam superposition AND an independent
 import numpy as np
 
 def pin_loads(Zw, Rw, Zc, th, sign=1.0):
-    """Reference sine-law inner-pin forces at input angle th, per 1 N*m (reference unit_case).
-    Returns force vectors on the PINS (reaction to the force on the disc, which acts along -u)."""
-    u = np.array([np.cos(th), np.sin(th)])
+    """Reference sine-law inner-pin forces at input angle th, per 1 N*m (reference unit_case), for a disc whose
+    eccentric points along sign*u (sign = +1 first disc, -1 second disc, 180 deg out of phase). The pins sit at the
+    output's angles chi for both discs. Returns force vectors on the PINS (reaction to the force on the disc, which acts
+    along -sign*u): the second disc loads the complementary pins (tq > 0) along -u, so both discs drive the output the
+    same way (output torque +1000 N*mm per N*m each)."""
+    u = sign*np.array([np.cos(th), np.sin(th)])
     chi = 2*np.pi*np.arange(Zw)/Zw - th/Zc
     tq = Rw*(np.cos(chi)*(-u[1]) - np.sin(chi)*(-u[0]))
     lo = tq < 0
     F = np.zeros(Zw)
     if lo.any():
         F[lo] = 1e3*np.abs(tq[lo])/np.sum(tq[lo]**2)
-    # force on disc along -u  ->  force on pin along +u
-    P = sign*F[:, None]*u[None, :]
+    # force on disc along -u_k  ->  force on pin along +u_k
+    P = F[:, None]*u[None, :]
     r = Rw*np.stack([np.cos(chi), np.sin(chi)], 1)
     return P, r, F
 
@@ -107,11 +110,11 @@ def case(name, Zw, Rw, Zc, L, gap, discs, T=1.0):
     for th in np.linspace(0, 2*np.pi, 120, endpoint=False):
         loads = []
         share = 1.0 if discs == 1 else 0.55
-        P, r, F = pin_loads(Zw, Rw, Zc, th, 1.0)
         for k in range(discs):
             a = gap + k*(L + gap) + L/2
-            sign = 1.0 if k == 0 else -1.0            # 2nd disc: eccentric 180 deg out -> opposite force, same pins
-            loads.append((a, sign*P*T*share))
+            sign = 1.0 if k == 0 else -1.0            # 2nd disc: eccentric 180 deg out -> complementary pins, along -u
+            P, r, F = pin_loads(Zw, Rw, Zc, th, sign)
+            loads.append((a, P*T*share))
         a_far = loads[-1][0]
         Fmax = max(np.max(np.hypot(P[:, 0], P[:, 1])) for _, P in loads)
         cant = Fmax*a_far

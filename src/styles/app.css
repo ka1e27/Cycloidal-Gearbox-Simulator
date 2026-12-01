@@ -212,6 +212,12 @@ button:disabled, input:disabled { cursor: not-allowed; }
 .seg-btn:hover { color: var(--ink); background: var(--hl); }
 .seg-btn.is-on { background: var(--ink); color: var(--paper); font-weight: 600; }
 @media (max-width: 420px) { .seg-btn { padding: 0 8px; white-space: normal; line-height: 1.15; } }
+/* many options: the buttons wrap onto more rows in a narrow column (the 1px gaps draw the dividers) */
+.seg-wrap { flex-wrap: wrap; gap: 1px; background: var(--field-border); }
+.seg-wrap .seg-btn { background: var(--surface); white-space: nowrap; min-height: 30px; height: auto; }
+.seg-wrap .seg-btn + .seg-btn { border-left: 0; }
+.seg-wrap .seg-btn:hover { background: var(--hl); }
+.seg-wrap .seg-btn.is-on { background: var(--ink); }
 
 /* ---------------------------------------------------------------- sections and form sheet */
 .section { margin-top: 18px; }

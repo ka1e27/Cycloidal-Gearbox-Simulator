@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { applySolverSolution, getCalcClient, type CalcJob, type GearboxInputs, type SolverResult } from '../../calc';
+import { applySolverSolution, deriveGeometry, getCalcClient, type CalcJob, type GearboxInputs, type SolverResult } from '../../calc';
 import { Button, Card, Notice, ProgressBar, StatusChip } from '../components/primitives';
 import { fixed } from '../format';
 import { useStore } from '../store';
-import type { Slot } from '../session';
+import { slotLabel, type Slot } from '../session';
 import { useWidth } from '../viz/useWidth';
 import { solverKey } from '../workbench/solverKey';
 
@@ -73,8 +73,22 @@ export function Heat({ res, curD, curK1 }: { res: SolverResult; curD: number; cu
   );
 }
 
+/**
+ * Housing OD of the solver's answer with the current inputs: D + 2 rr + 2 wall for pins, 2 R_h + 2 wall for an integral
+ * ring (R_h grows with e). null when there is no answer or it cannot be computed.
+ */
+export function solverHousingOD(res: SolverResult | null, eff: GearboxInputs): number | null {
+  if (!res || res.minD == null || res.bestE == null) return null;
+  try {
+    const od = deriveGeometry(applySolverSolution(eff, res.minD, res.bestE)).housingOD;
+    return Number.isFinite(od) ? od : null;
+  } catch {
+    return null;
+  }
+}
+
 export function SolverPanel({ slot, eff, K1 }: { slot: Slot; eff: GearboxInputs; K1: number }) {
-  const { updateGearbox, notify, u, solverMemo, rememberSolver } = useStore();
+  const { updateGearbox, notify, u, solverMemo, rememberSolver, state } = useStore();
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState(0);
   // the last result of this slot lives in the store, so it survives collapsing the section or switching joints
@@ -107,8 +121,10 @@ export function SolverPanel({ slot, eff, K1 }: { slot: Slot; eff: GearboxInputs;
   };
 
   const stale = res != null && key !== solverKey(eff);
-  const canApply = res && !res.noSolution && res.minD != null && res.bestE != null && res.valid;
-  const housing = useMemo(() => (res?.minD != null ? res.minD + 2 * eff.rr + 2 * eff.wall : null), [res, eff.rr, eff.wall]);
+  // a result for other inputs is shown greyed with a refresh hint, but it is not applied
+  const canApply = !!res && !stale && res.valid && !res.noSolution && res.minD != null && res.bestE != null;
+  const housing = useMemo(() => solverHousingOD(res, eff), [res, eff]);
+  const jointName = slotLabel(state.arm, slot);
 
   return (
     <Card
@@ -135,7 +151,7 @@ export function SolverPanel({ slot, eff, K1 }: { slot: Slot; eff: GearboxInputs;
       )}
       {res && res.valid && (
         <div className={`solver-out${stale ? ' is-stale' : ''}`}>
-          {stale && <Notice kind="info" title="Inputs changed since this run">Press Run again to refresh the result.</Notice>}
+          {stale && <Notice kind="info" title="Inputs changed since this run">Press Run again to refresh the result before applying it.</Notice>}
           {res.noSolution ? (
             <Notice kind="warning" title={`No solution up to D = ${u.fu('length', res.Dmax, { dp: 0 })}`}>
               {res.floorD != null
@@ -165,7 +181,7 @@ export function SolverPanel({ slot, eff, K1 }: { slot: Slot; eff: GearboxInputs;
                 variant="primary"
                 onClick={() => {
                   updateGearbox(slot, (g) => applySolverSolution(g, res.minD as number, res.bestE as number));
-                  notify('success', `Applied D = ${u.fu('length', res.minD, { dp: 0 })}, e = ${u.fu('length', res.bestE, { dp: 3 })} to ${slot === 'custom' ? 'Custom' : slot}.`);
+                  notify('success', `Applied D = ${u.fu('length', res.minD, { dp: 0 })}, e = ${u.fu('length', res.bestE, { dp: 3 })} to ${jointName}.`);
                 }}
               >
                 Apply to inputs

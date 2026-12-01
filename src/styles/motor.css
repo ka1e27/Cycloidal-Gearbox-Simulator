@@ -48,6 +48,12 @@ p.motor-line.is-bad { color: var(--bad-ink); }
   .lv-row.has-ratio-mode .lv-toggle { grid-column: 1; grid-row: 2; justify-content: flex-start; }
   .lv-row.has-ratio-mode .lv-value { grid-column: 1; grid-row: 3; }
 }
+@container (max-width: 560px) {
+  .lv-row.has-ratio-mode { grid-template-columns: minmax(0, 1fr); }
+  .lv-row.has-ratio-mode .lv-name { grid-column: 1; grid-row: 1; }
+  .lv-row.has-ratio-mode .lv-toggle { grid-column: 1; grid-row: 2; justify-content: flex-start; }
+  .lv-row.has-ratio-mode .lv-value { grid-column: 1; grid-row: 3; }
+}
 .rm-note { font-size: 12.5px; color: var(--ink-2); margin: 2px 0 0; }
 .rm-note.is-bad { color: var(--bad-ink); font-weight: 500; }
 .rm-set { font-family: var(--font-mono); font-size: 12.5px; color: var(--ink-2); }

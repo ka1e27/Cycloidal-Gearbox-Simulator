@@ -68,7 +68,9 @@ describe('results view', () => {
     expect(html).toMatch(/Inner hole clearance → 0\.070 mm/);
     expect(html).toContain('Custom (edited values)');
     expect(html).toContain('Use the fitted clearances');
-    for (const t of ['Backlash at the output', 'Design (no errors)', 'Most builds (p95)', 'Typical build (p50)', 'Worst case', 'arcminutes', '1/60 of a degree', 'before run-in', 'Kc strength', 'Kc life', 'Torsional stiffness', 'Twist at T_req', 'Tool tip slop', 'What drives it']) {
+    for (const t of ['Backlash at the output', 'Design (no errors)', 'Most builds (p95)', 'Typical build (p50)', 'Worst case', 'arcminutes', '1/60 of a degree', 'before run-in', 'Kc strength', 'Kc life', 'Torsional stiffness', 'Twist at T_req', 'Tool tip slop', 'What drives it',
+      // the hole play scatters the pins both ways; the backlash sensitivity is a share of the worst case, not a variance
+      'Play and hole fit', 'scatters the pin positions both ways', 'Share of the worst-case backlash', 'Share of the Kc variance']) {
       expect(html, t).toContain(t);
     }
     expect(html).toContain('The checks use the typed Kc');
@@ -117,8 +119,22 @@ describe('DXF clearances are gearbox inputs', () => {
     expect(html).toContain('value="0.07"');
     expect(html).toContain('value="0.01"');
     expect(html).toContain('Disc bore clearance');
+    // the bushing bore: 2 x the bushing play (0.025 mm radial) on a bolt + bushing gearbox
+    expect(html).toContain('Bushing bore clearance');
+    expect(html).toContain('value="0.05"');
     const r = buildParts(s.gearboxes.J2, {}, 'J2');
     expect(r.info!.profileOffset).toBeCloseTo(s.gearboxes.J2.rr + 0.065, 12);
+  });
+
+  it('an unusable clearance refuses the export: the reason shows and every download is disabled', () => {
+    const s = defaultSession();
+    s.gearboxes.J2 = withTolerance(s.gearboxes.J2, { profileClearance: -0.1 });
+    const html = render(s, GearboxScreen);
+    expect(html).toContain('Nothing to export yet');
+    expect(html).toContain('Profile clearance must be &gt;= 0 mm');
+    const buttons = html.match(/<button[^>]*aria-label="Download [^"]*"[^>]*>/g) ?? [];
+    expect(buttons.length).toBeGreaterThan(4);
+    for (const b of buttons) expect(b).toContain('disabled');
   });
 
   it('old stored DXF clearances move into every gearbox without a spec, once', () => {
