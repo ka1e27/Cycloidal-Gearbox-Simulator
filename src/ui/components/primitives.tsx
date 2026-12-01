@@ -228,6 +228,7 @@ export function Segmented<T extends string | number>({
   label,
   size = 'md',
   fullWidth,
+  wrap,
   help,
   helpLabel,
 }: {
@@ -237,6 +238,8 @@ export function Segmented<T extends string | number>({
   label: string;
   size?: 'sm' | 'md';
   fullWidth?: boolean;
+  /** Many options: wrap onto more rows in a narrow column instead of running past its edge */
+  wrap?: boolean;
   /** Info tip shown right after the group (for a segmented control that is not inside a FieldRow) */
   help?: HelpEntry;
   /** Name in the tip's title and its "About …" label; defaults to `label` */
@@ -257,7 +260,7 @@ export function Segmented<T extends string | number>({
     refs.current[n]?.focus();
   };
   const group = (
-    <div className={`seg seg-${size}${fullWidth ? ' seg-full' : ''}`} role="radiogroup" aria-label={label} onKeyDown={onKey}>
+    <div className={`seg seg-${size}${fullWidth ? ' seg-full' : ''}${wrap ? ' seg-wrap' : ''}`} role="radiogroup" aria-label={label} onKeyDown={onKey}>
       {options.map((o, i) => (
         <button
           key={String(o.value)}

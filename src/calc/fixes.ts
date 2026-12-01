@@ -20,7 +20,7 @@
 //                   ring contact or the tooth root governs), tool radius (standard end mills below the current one, when the
 //                   tool fillet check fails)
 //   ratio           never as a gearbox fix; only "use the recommended ratio" (e rescaled to keep K1) when a motor is
-//                   given and the motor check is above the target
+//                   given and the motor check is above the target (a higher Zp for margin stays inside Zp 12..26)
 // Searches run at the coarse resolution; every reported fix is re-checked at full SPEC resolution (newMaxUtil,
 // governing, statuses), and monotone searches are adjusted at full resolution so the next value down fails.
 
@@ -33,7 +33,7 @@ import {
   standoffGalls, standoffMaterialProps, type MaterialProps, type StandoffMaterialId,
 } from './materials';
 import { END_MILL_RADII, integralSpecOf } from './integral';
-import { checkMotor, K1_MAX, K1_MIN, recommendRatio, rescaleEForZp, type MotorSpec } from './motor';
+import { ADVISOR_ZP_RANGE, checkMotor, K1_MAX, K1_MIN, recommendRatio, rescaleEForZp, type MotorSpec } from './motor';
 import { now, runAsync, runSync, type RunHooks } from './runner';
 import { REAMED_HOLE_PLAY, analyzeTolerance, fitClearances, matchProcess, processPreset, processSpec, ringTolOf, tighterProcesses, toleranceOf, withStandoffPockets } from './tolerance';
 import { resolveKc, withResolvedKc } from './toleranceKc';
@@ -958,8 +958,10 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
     const rec = recommendRatio({ Treq: inputs.Treq, Tdes: inputs.Tdes }, motor);
     if (rec.Zp != null) {
       let Zp = rec.Zp;
-      const zMax = Math.min(60, rec.ratioMax != null ? Math.floor(rec.ratioMax + 1e-9) + 1 : 60);
-      for (let z = rec.Zp; z <= zMax; z++) {
+      // the extra margin stays inside the Zp range the recommendation and the advisor's "ratio from motor" use (12..26)
+      const zMin = Math.max(rec.Zp, ADVISOR_ZP_RANGE.min);
+      const zMax = Math.min(ADVISOR_ZP_RANGE.max, rec.ratioMax != null ? Math.floor(rec.ratioMax + 1e-9) + 1 : ADVISOR_ZP_RANGE.max);
+      for (let z = zMin; z <= zMax; z++) {
         const mu = motorAt(z);
         if (mu != null && mu <= target + EPS) { Zp = z; break; }
       }

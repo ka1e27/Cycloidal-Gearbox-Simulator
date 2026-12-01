@@ -12,7 +12,7 @@ import {
   withStandoffPockets, withTolerance,
   type CalcJob, type GearboxInputs, type StatisticalFit, type ToleranceResult, type ToleranceSpec,
 } from '../calc';
-import { CUSTOM, computeArmResult, effectiveInputs, type Session, type Slot } from './session';
+import { CUSTOM, computeArmResult, effectiveInputs, ownGet, type Session, type Slot } from './session';
 import { useStore } from './store';
 
 const DEBOUNCE_MS = 350;
@@ -106,12 +106,25 @@ export function ToleranceProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => () => { job.current?.job.cancel(); }, []);
 
+  // a removed joint's last result goes with it (a joint added later under the same id must not show it)
+  useEffect(() => {
+    const live = new Set(list.map((w) => w.slot));
+    setLast((l) => {
+      const gone = Object.keys(l).filter((k) => !live.has(k));
+      if (!gone.length) return l;
+      const n = { ...l };
+      for (const k of gone) delete n[k];
+      return n;
+    });
+  }, [list]);
+
   // Statistical clearance fits: the stored spec already holds the worst-case fit; when the worker's fit returns, the
   // clearances are replaced, unless the process values changed or the user edited a clearance in the meantime.
   const [fitting, setFitting] = useState<Record<string, boolean>>({});
-  const fitJobs = useRef<Record<string, CalcJob<StatisticalFit | null>>>({});
+  // keyed by joint id: no prototype, so an id never reads an Object.prototype member
+  const fitJobs = useRef<Record<string, CalcJob<StatisticalFit | null>>>(Object.create(null));
   const requestFit = useCallback((slot: Slot, inputs: GearboxInputs, spec: ToleranceSpec) => {
-    fitJobs.current[slot]?.cancel();
+    ownGet(fitJobs.current, slot)?.cancel();
     const key = statFitKey(inputs, spec);
     const applied = { p: spec.profileClearance, i: spec.innerHoleClearance };
     const j = getCalcClient().statFit(inputs, spec);
@@ -133,7 +146,7 @@ export function ToleranceProvider({ children }: { children: ReactNode }) {
   useEffect(() => () => { for (const j of Object.values(fitJobs.current)) j.cancel(); }, []);
 
   const keys = useMemo(() => {
-    const o: Record<string, string> = {};
+    const o = Object.create(null) as Record<string, string>;
     for (const w of list) o[w.slot] = w.key;
     return o;
   }, [list]);
@@ -157,10 +170,10 @@ const NONE: SlotTolerance = { result: null, shown: null, pending: false, progres
 export function useTolerance(slot: Slot | null): SlotTolerance {
   const v = useContext(Ctx);
   if (!v || !slot) return NONE;
-  const key = v.keys[slot];
+  const key = ownGet(v.keys, slot);
   if (!key) return NONE;
-  const result = v.results[key] ?? null;
-  const shown = result ?? v.last[slot] ?? null;
+  const result = ownGet(v.results, key) ?? null;
+  const shown = result ?? ownGet(v.last, slot) ?? null;
   return { result, shown, pending: !result, progress: v.running?.key === key ? v.running.fraction : null };
 }
 
@@ -168,9 +181,9 @@ export function useTolerance(slot: Slot | null): SlotTolerance {
 export function useAllTolerance(): Record<string, ToleranceResult | null> {
   const v = useContext(Ctx);
   return useMemo(() => {
-    const o: Record<string, ToleranceResult | null> = {};
+    const o = Object.create(null) as Record<string, ToleranceResult | null>;
     if (!v) return o;
-    for (const [slot, key] of Object.entries(v.keys)) o[slot] = v.results[key] ?? null;
+    for (const [slot, key] of Object.entries(v.keys)) o[slot] = ownGet(v.results, key) ?? null;
     return o;
   }, [v]);
 }
@@ -184,7 +197,7 @@ export function useToleranceVersion(): number {
 export function useStatFit(slot: Slot | null): { fitting: boolean; request: (inputs: GearboxInputs, spec: ToleranceSpec) => void } {
   const v = useContext(Ctx);
   return {
-    fitting: !!(v && slot && v.fitting[slot]),
+    fitting: !!(v && slot && ownGet(v.fitting, slot)),
     request: (inputs, spec) => { if (v && slot) v.requestFit(slot, inputs, spec); },
   };
 }

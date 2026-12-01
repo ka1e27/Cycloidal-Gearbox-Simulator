@@ -3,7 +3,7 @@
 import { createElement, type ComponentType } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it } from 'vitest';
-import { PRESETS, defaultArmInputs, recommendRatio, type ArmInputs, type MotorSpec } from '../../calc';
+import { PRESETS, SINGLE_STAGE_ZP_RANGE, defaultArmInputs, recommendRatio, type ArmInputs, type MotorSpec } from '../../calc';
 import { defaultLockState, lockedCount, normalizeLockState, ratioModeOf, toEngineLocks } from '../advisorLocks';
 import {
   MOTOR_PRESETS, applyPreset, makeCustom, motorChip, motorUsable, patchMotor, presetIdOf, ratioPlanFor, recommendedText, rescaleEForZp, setMotor,
@@ -242,9 +242,16 @@ describe('short texts', () => {
   it('recommendedText and motorChip', () => {
     const ok = recommendRatio({ Treq: 5.87, Tdes: 8.81 }, NEMA17);
     expect(recommendedText(ok)).toEqual({ text: '24:1 (Zp 25)', reason: null });
-    const warn = recommendRatio({ Treq: 2.25, Tdes: 3.38 }, NEMA17);
+    // J3 (8.84:1): the recommendation keeps to the advisor range, so it is 11:1 (Zp 12) with no warning
+    const j3 = recommendRatio({ Treq: 2.25, Tdes: 3.38 }, NEMA17);
+    expect(recommendedText(j3)).toEqual({ text: '11:1 (Zp 12)', reason: null });
+    // over every single-stage Zp it would be 9:1 (Zp 10), which the advisor does not search: flagged
+    const warn = recommendRatio({ Treq: 2.25, Tdes: 3.38 }, NEMA17, { zpRange: SINGLE_STAGE_ZP_RANGE });
     expect(recommendedText(warn).text).toBe('9:1 (Zp 10)');
     expect(recommendedText(warn).reason).toMatch(/advisor/);
+    // above the advisor range: no ratio, the headline says why
+    const high = recommendRatio({ Treq: 10, Tdes: 16 }, NEMA17);
+    expect(recommendedText(high)).toEqual({ text: '—', reason: 'Needs 41.8:1, above 25:1 (Zp 26)' });
     const bad = recommendRatio({ Treq: 5.87, Tdes: 8.81 }, { ...NEMA17, requiredSpeed_degps: 360 });
     expect(recommendedText(bad)).toEqual({ text: '—', reason: 'No ratio fits torque and speed' });
     expect(recommendedText(null).text).toBe('—');

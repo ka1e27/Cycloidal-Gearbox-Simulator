@@ -16,6 +16,8 @@ export type WorkerRequest =
   | { type: 'cancel'; id: number };
 
 export type WorkerResponse =
+  /** Posted once when the worker module has loaded (the client tells a failed start from a crash by it) */
+  | { type: 'ready' }
   | { type: 'progress'; id: number; kind: 'solve'; progress: SolverProgress }
   | { type: 'progress'; id: number; kind: 'advise'; progress: AdvisorProgress }
   | { type: 'progress'; id: number; kind: 'fixes'; progress: FixProgress }

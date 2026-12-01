@@ -114,6 +114,33 @@ describe('pin construction and bending limits', () => {
   });
 });
 
+describe('normalize: material kind is metal or polymer', () => {
+  it('an unknown or missing kind (hand-edited file) follows the stiffness, so a plastic keeps its warning', () => {
+    const json = (g: GearboxInputs) => JSON.parse(JSON.stringify(g));
+    const d = defaultGearboxInputs();
+    const pla = json({ ...d, discMaterial: { ...materialProps('pla'), kind: 'plastic' as never } });
+    const n = normalizeGearboxInputs(pla);
+    expect(n.discMaterial.kind).toBe('polymer');
+    expect(n.discMaterial.form).toBe('printed');
+    expect(checkGearbox(n).polymerWarning).toBe(true);
+    // missing kind on a plastic bushing, a numeric kind on a steel standoff, garbage on a G10 housing
+    const raw = json(d);
+    raw.outerPin.material = { ...materialProps('pom') };
+    delete raw.outerPin.material.kind;
+    raw.innerPin.material.kind = 7;
+    raw.outerPin.housingMaterial = { ...materialProps('g10'), kind: 'Composite' };
+    const m = normalizeGearboxInputs(raw);
+    expect(m.outerPin.material.kind).toBe('polymer');
+    expect(m.innerPin.material.kind).toBe('metal');
+    expect(m.outerPin.housingMaterial!.kind).toBe('polymer');
+    expect(m.discMaterial.kind).toBe('metal');
+    // valid kinds are kept as saved (a stiff polymer stays a polymer)
+    const keep = normalizeGearboxInputs(json({ ...d, discMaterial: { ...materialProps('al-6061'), kind: 'polymer' } }));
+    expect(keep.discMaterial.kind).toBe('polymer');
+    expect(normalizeGearboxInputs(json(d))).toEqual(d);
+  });
+});
+
 describe('disc mass estimate', () => {
   it('equals (profile area - bore - holes) x L x density', () => {
     const r = checkGearbox(defaultGearboxInputs());

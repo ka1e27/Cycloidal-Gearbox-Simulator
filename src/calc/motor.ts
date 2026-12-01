@@ -4,7 +4,8 @@
 // Formulas (eta = gearbox efficiency, default 0.85; ratio = Zp - 1 for a cycloidal stage):
 //   ratio_min = max( T_des / (eta * T_peak),  T_req / (eta * T_cont) when T_cont is given )
 //   ratio_max = (max_speed_rpm * 6 deg/s per rpm) / required_speed_deg_s   when both are given
-//   recommended Zp = smallest integer Zp with Zp - 1 >= ratio_min and Zp - 1 <= ratio_max, inside the allowed Zp range
+//   recommended Zp = smallest integer Zp with Zp - 1 >= ratio_min and Zp - 1 <= ratio_max, inside the allowed Zp range,
+//                    by default the Design Advisor's (12 to 26), so it is the smallest Zp "ratio from motor" searches
 //   output torque capacity = eta * T_peak * ratio (peak) and eta * T_cont * ratio (continuous)
 //   output speed = max_speed_rpm * 6 / ratio  (deg/s, at full motor speed)
 //   overload: eta * T_peak * ratio > T_des -> a stalled motor can exceed the gearbox design torque;
@@ -17,10 +18,15 @@ import { ZP_OPTIONS } from './catalog';
 export const RPM_TO_DEGPS = 6;
 /** Gearbox efficiency used when none is given. */
 export const DEFAULT_MOTOR_EFFICIENCY = 0.85;
-/** Zp range a recommendation may use (a cycloidal stage needs at least 8 outer pins). */
-export const RECOMMEND_ZP_RANGE: ZpRange = { min: 8, max: 60 };
-/** Zp range the Design Advisor searches (from the catalog, 12 to 26). */
+/** Zp range the Design Advisor searches (from the catalog, 12 to 26; "ratio from motor" searches every whole Zp in it). */
 export const ADVISOR_ZP_RANGE: ZpRange = { min: Math.min(...ZP_OPTIONS), max: Math.max(...ZP_OPTIONS) };
+/**
+ * Zp range a recommendation uses by default: the Design Advisor's (CLAUDE.md Addition 8), so the recommended Zp is the
+ * smallest Zp of the set the advisor searches in "ratio from motor" mode (motorZpSet).
+ */
+export const RECOMMEND_ZP_RANGE: ZpRange = ADVISOR_ZP_RANGE;
+/** Every Zp a single cycloidal stage can use (at least 8 outer pins), for the information line `wideZp`. */
+export const SINGLE_STAGE_ZP_RANGE: ZpRange = { min: 8, max: 60 };
 /** Above this ratio a single cycloidal stage stops being sensible (efficiency, backlash, pin loads). */
 export const SINGLE_STAGE_SENSIBLE_RATIO = 40;
 
@@ -101,8 +107,11 @@ export function hasMotorTorque(m: MotorSpec | null | undefined): m is MotorSpec 
   return !!m && fin(m.Tpeak_Nm) && m.Tpeak_Nm > 0;
 }
 
-/** Friendly range messages for the motor fields. Missing optional fields are fine. */
-export function validateMotor(m: MotorSpec | null | undefined): { errors: string[]; warnings: string[] } {
+/**
+ * Friendly range messages for the motor fields. Missing optional fields are fine. A direct-drive servo does not use the
+ * gearbox efficiency, so with `drive` 'servo' it is not checked.
+ */
+export function validateMotor(m: MotorSpec | null | undefined, drive: 'cycloidal' | 'servo' = 'cycloidal'): { errors: string[]; warnings: string[] } {
   const errors: string[] = [];
   const warnings: string[] = [];
   if (!m || typeof m !== 'object') return { errors, warnings };
@@ -117,7 +126,8 @@ export function validateMotor(m: MotorSpec | null | undefined): { errors: string
   opt(m.maxSpeed_rpm, 'Motor max speed', 'rpm', MOTOR_LIMITS.speed_rpm);
   opt(m.requiredSpeed_degps, 'Required joint speed', 'deg/s', MOTOR_LIMITS.speed_degps);
   const [eLo, eHi] = MOTOR_LIMITS.efficiency;
-  if (!fin(m.efficiency)) errors.push('Gearbox efficiency is not a number');
+  if (drive === 'servo') { /* direct drive: the efficiency is not used */ }
+  else if (!fin(m.efficiency)) errors.push('Gearbox efficiency is not a number');
   else if (m.efficiency < eLo || m.efficiency > eHi) errors.push(`Gearbox efficiency must be between ${eLo} and ${eHi} (0.85 is typical for a cycloidal stage)`);
   else if (m.efficiency < 0.6) warnings.push('An efficiency below 0.6 is unusually low for a cycloidal stage (typical 0.75 to 0.9).');
   if (fin(m.Tpeak_Nm) && fin(m.Tcont_Nm) && m.Tcont_Nm > m.Tpeak_Nm && !errors.length) {
@@ -160,12 +170,18 @@ export interface MotorRecommendation {
   minSetBy: 'peak' | 'continuous' | null;
   /** (max rpm * 6) / required deg/s, null unless both are given */
   ratioMax: number | null;
-  /** Recommended number of outer pins (smallest valid), null when infeasible or incomplete */
+  /** Recommended number of outer pins (smallest valid one inside the Zp range used), null when infeasible or incomplete */
   Zp: number | null;
   /** Zp - 1 */
   ratio: number | null;
   /** Why there is no Zp: the speed cap, or the Zp range */
   infeasibleBy: 'speed' | 'range' | null;
+  /**
+   * Information only: the smallest Zp of any single stage (SINGLE_STAGE_ZP_RANGE, 8 to 60) that meets the torque and
+   * the speed, whatever the range used. It differs from `Zp` when the answer lies outside that range (Zp 10 below the
+   * advisor's 12, or Zp 29 above its 26). null when no single stage fits.
+   */
+  wideZp: number | null;
   /** Zp lies inside the advisor's range */
   inAdvisorRange: boolean;
   /** ratio <= 40: a single stage is sensible */
@@ -190,7 +206,7 @@ export interface MotorRecommendation {
 }
 
 export interface RecommendOptions {
-  /** Zp range the recommendation may use. Default 8 to 60 */
+  /** Zp range the recommendation may use. Default: the Design Advisor's, 12 to 26 */
   zpRange?: ZpRange;
   /** Range used only to flag "outside the advisor's search". Default 12 to 26 */
   advisorRange?: ZpRange;
@@ -200,7 +216,7 @@ function blankRecommendation(status: RecommendStatus, load: Partial<MotorLoad>, 
   return {
     status, errors: [], warnings: [], Treq: load.Treq ?? NaN, Tdes: load.Tdes ?? NaN, eta,
     ratioMinPeak: null, ratioMinCont: null, ratioMin: null, minSetBy: null, ratioMax: null,
-    Zp: null, ratio: null, infeasibleBy: null, inAdvisorRange: false, singleStageSensible: false,
+    Zp: null, ratio: null, infeasibleBy: null, wideZp: null, inAdvisorRange: false, singleStageSensible: false,
     outputPeak_Nm: null, outputCont_Nm: null, marginPeak: null, marginCont: null,
     outputSpeed_degps: null, outputSpeed_rpm: null, motorSpeedNeeded_rpm: null, headline: '', reasons: [],
   };
@@ -285,8 +301,15 @@ export function recommendRatio(
     const rLo = range.min - 1;
     const rHi = range.max - 1;
     const rWanted = Math.max(rLo, Math.ceil(ratioMin - TOL));
+    const isAdvisorRange = range.min === adv.min && range.max === adv.max;
+    const rangeName = `${isAdvisorRange ? 'the Design Advisor’s range' : 'the allowed range'} (Zp ${range.min} to ${range.max})`;
+    // the same search over every single-stage Zp (8 to 60), as information when it lies outside the range used
+    const wLo = SINGLE_STAGE_ZP_RANGE.min - 1;
+    const wWanted = Math.max(wLo, Math.ceil(ratioMin - TOL));
+    rec.wideZp = wWanted <= SINGLE_STAGE_ZP_RANGE.max - 1 && (ratioMax == null || wWanted <= ratioMax + TOL) ? wWanted + 1 : null;
+    const wideOutside = rec.wideZp != null && (rec.wideZp < range.min || rec.wideZp > range.max);
     if (ratioMin < rLo - TOL && Tdes > 0) {
-      why.push(`Torque alone would allow ${r1(ratioMin)}:1, but a cycloidal stage needs at least ${rLo}:1 (Zp ${range.min}).`);
+      why.push(`Torque alone would allow ${r1(ratioMin)}:1, but the smallest ratio in ${rangeName} is ${rLo}:1 (Zp ${range.min}).`);
     }
 
     if (ratioMax != null && rWanted > ratioMax + TOL) {
@@ -297,21 +320,28 @@ export function recommendRatio(
       if (ratioMin > ratioMax + TOL) {
         why.push(`Not possible: torque needs ≥ ${r1(ratioMin)}:1 but the speed limit allows only ≤ ${r1(ratioMax)}:1.`);
       } else if (rFloor < rLo) {
-        why.push(`Not possible: the speed limit allows only ≤ ${r1(ratioMax)}:1, below the ${rLo}:1 minimum of a cycloidal stage (Zp ${range.min}).`);
+        why.push(`Not possible: the speed limit allows only ≤ ${r1(ratioMax)}:1, below the ${rLo}:1 minimum of ${rangeName}.`);
       } else {
         why.push(`Not possible: no whole-number ratio fits between ${r1(ratioMin)}:1 and ${r1(ratioMax)}:1.`);
       }
       const fixes: string[] = [];
-      const useR = Math.max(rLo, rFloor);
-      if (useR > 0 && Tdes > 0) {
+      // a stronger motor helps only when the speed allows a ratio inside the range (the highest one, useR)
+      const useR = Math.min(rHi, rFloor);
+      const torqueHelps = useR >= rLo && useR > 0 && Tdes > 0;
+      if (torqueHelps) {
         const needPeak = Tdes / (eta * useR);
         const needCont = Tcont != null ? Treq / (eta * useR) : null;
         fixes.push(`a motor with at least ${T(Math.max(needPeak, needCont ?? 0))} peak torque (at ${useR}:1)`);
       }
+      // a faster motor or a slower joint helps only when the torque allows a ratio inside the range (the lowest one, rNeed)
       const rNeed = Math.max(rLo, Math.ceil(ratioMin - TOL));
-      fixes.push(`a motor that reaches ${sig((reqSpeed as number) * rNeed / RPM_TO_DEGPS)} rpm (at ${rNeed}:1)`);
-      fixes.push(`a joint speed of at most ${sig((maxRpm as number) * RPM_TO_DEGPS / rNeed)} deg/s (at ${rNeed}:1)`);
-      fixes.push('a lower service factor or torque');
+      if (rNeed <= rHi && rNeed > 0) {
+        fixes.push(`a motor that reaches ${sig((reqSpeed as number) * rNeed / RPM_TO_DEGPS)} rpm (at ${rNeed}:1)`);
+        fixes.push(`a joint speed of at most ${sig((maxRpm as number) * RPM_TO_DEGPS / rNeed)} deg/s (at ${rNeed}:1)`);
+      }
+      if (torqueHelps) fixes.push('a lower service factor or torque');
+      if (wideOutside) fixes.push(`${ratioLabel(rec.wideZp as number)}, outside ${rangeName} (the Gearbox page can check it)`);
+      if (!fixes.length) fixes.push('a stronger and faster motor');
       why.push(`Options: ${fixes.join('; ')}.`);
       rec.headline = 'No ratio fits torque and speed';
       rec.reasons = why;
@@ -320,8 +350,11 @@ export function recommendRatio(
     if (rWanted > rHi) {
       rec.status = 'infeasible';
       rec.infeasibleBy = 'range';
-      why.push(`Not possible in one stage: it needs ${r1(ratioMin)}:1, above the ${rHi}:1 (Zp ${range.max}) limit. Use a stronger motor or add a belt or gear reduction before the cycloidal stage.`);
-      rec.headline = `Needs ${r1(ratioMin)}:1, too high for one stage`;
+      why.push(`Not possible within ${rangeName}: it needs ${r1(ratioMin)}:1, above ${rHi}:1 (Zp ${range.max}). Use a stronger motor or add a belt or gear reduction before the cycloidal stage.`);
+      if (wideOutside) {
+        why.push(`Outside ${rangeName}, a single stage of ${ratioLabel(rec.wideZp as number)} would carry it; the Gearbox page can check it, the Design Advisor does not search it.`);
+      }
+      rec.headline = `Needs ${r1(ratioMin)}:1, above ${rHi}:1 (Zp ${range.max})`;
       rec.reasons = why;
       return rec;
     }
@@ -342,11 +375,14 @@ export function recommendRatio(
     }
     if (reqSpeed != null) rec.motorSpeedNeeded_rpm = (reqSpeed * ratio) / RPM_TO_DEGPS;
 
-    why.push(`Smallest whole-number cycloidal ratio: ${ratioLabel(Zp)}.`);
+    why.push(`Smallest whole-number cycloidal ratio in ${rangeName}: ${ratioLabel(Zp)}.`);
     const mp = rec.marginPeak != null ? ` (${pct(rec.marginPeak)} of T_des)` : '';
     why.push(`At ${ratio}:1 the gearbox can deliver ${T(rec.outputPeak_Nm)} peak${mp}${rec.outputCont_Nm != null ? ` and ${T(rec.outputCont_Nm)} continuous` : ''}.`);
     if (rec.outputSpeed_degps != null) {
       why.push(`Full motor speed gives ${sig(rec.outputSpeed_degps)} deg/s (${sig(rec.outputSpeed_rpm as number)} rpm) at the joint.`);
+    }
+    if (wideOutside && (rec.wideZp as number) < Zp) {
+      why.push(`A ${ratioLabel(rec.wideZp as number)} stage would also carry it, but it lies outside ${rangeName}, which the recommendation keeps to (the Gearbox page can still check it).`);
     }
     if (!rec.inAdvisorRange) {
       why.push(`Zp ${Zp} is outside the Design Advisor’s search range (Zp ${adv.min} to ${adv.max}). The Gearbox page can still check it.`);
@@ -478,7 +514,7 @@ export function checkMotor(
   const c = blankCheck('incomplete', drive);
   try {
     if (!motor) { c.problems.push('No motor entered.'); return c; }
-    const v = validateMotor(motor);
+    const v = validateMotor(motor, drive === 'servo' ? 'servo' : 'cycloidal');
     if (v.errors.length) { c.status = 'invalid'; c.errors = v.errors; return c; }
     c.warnings = v.warnings;
     const lp = loadProblem(load);
@@ -568,11 +604,11 @@ export interface JointMotorInfo {
  * `Zp` is the joint's current gearbox Zp (cycloidal joints; ignored for a servo).
  */
 export function analyzeJointMotor(
-  joint: { drive: 'cycloidal' | 'servo'; motor?: MotorSpec },
+  joint: { drive: 'cycloidal' | 'servo'; motor?: MotorSpec } | null | undefined,
   load: MotorLoad, Zp: number | null | undefined,
 ): JointMotorInfo | null {
-  const spec = joint.motor;
-  if (!spec) return null;
+  const spec = joint?.motor;
+  if (!joint || !spec || typeof spec !== 'object') return null;
   return {
     spec,
     recommendation: joint.drive === 'cycloidal' ? recommendRatio(load, spec) : null,

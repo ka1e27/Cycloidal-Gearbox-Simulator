@@ -2,8 +2,8 @@
 // the default five joints. Every expected number is worked out on paper in the comments (g = 9.81, kg and m).
 import { describe, expect, it } from 'vitest';
 import {
-  computeArm, defaultArmInputs, G, isTiltedYaw, jointLabel, makeJoint, MAX_JOINTS, nextJointId, normalizeArmInputs,
-  validateArmInputs,
+  computeArm, defaultArmInputs, G, hasPitchUpstream, isTiltedPitch, isTiltedYaw, isVerticalRoll, jointLabel, makeJoint, MAX_JOINTS,
+  nextJointId, normalizeArmInputs, validateArmInputs,
 } from '../index';
 import type { ArmInputs, ArmJoint, DriveType, MotionType } from '../index';
 
@@ -325,5 +325,107 @@ describe('joint list helpers', () => {
     expect(messy.joints[1].length_mm).toBe(5);
     expect(messy.payload_g).toBe(7);
     expect(computeArm(messy).valid).toBe(true);
+  });
+});
+
+describe('a roll with no pitch upstream turns the vertical base column (like a base yaw)', () => {
+  // J1 yaw 300 g, column 100 mm 50 g | J2 roll 200 g, column 100 mm 50 g | J3 pitch 400 g, bar 200 mm 100 g |
+  // J4 pitch 200 g, tool 150 mm 60 g | payload 500 g, alpha 1
+  const a = chain([
+    ['yaw', 'cycloidal', 300, 100, 50],
+    ['roll', 'cycloidal', 200, 100, 50],
+    ['pitch', 'cycloidal', 400, 200, 100],
+    ['pitch', 'cycloidal', 200, 150, 60],
+  ], 500, 1);
+  const r = computeArm(a);
+  it('has no gravity torque (its axis is vertical in every pose), only alpha * I_z', () => {
+    expect(isVerticalRoll(a.joints, 1)).toBe(true);
+    expect(r.joints[1].verticalAxis).toBe(true);
+    near(r.joints[1].TstaticModel, 0, 1e-12);
+    // I_z with the arm straight out: bar 100 g at 0.1 (0.2 m rod), J4 200 g at 0.2, tool 60 g at 0.275 (0.15 m rod), payload at 0.35
+    const I = 0.1 * (0.1 ** 2 + 0.2 ** 2 / 12) + 0.2 * 0.2 ** 2 + 0.06 * (0.275 ** 2 + 0.15 ** 2 / 12) + 0.5 * 0.35 ** 2; // 0.0752333
+    near(r.joints[1].inertia, I);
+    near(r.joints[1].inertia, r.joints[0].inertia); // the same as the base yaw below it
+    near(r.joints[1].Treq, 1 * I);
+    expect(r.joints[1].note).toMatch(/vertical/);
+  });
+  it('bearing: the outboard weight is axial thrust, the reach moment is the overturning moment, no radial load', () => {
+    near(r.joints[1].outboardWeight_N, G * 1.31); // 0.05 + 0.4 + 0.1 + 0.2 + 0.06 + 0.5
+    near(r.joints[1].bearingAxial_N, G * 1.31);
+    near(r.joints[1].bearingRadial_N, 0, 1e-12);
+    near(r.joints[1].bearingTiltMoment_Nm, G * (0.1 * 0.1 + 0.2 * 0.2 + 0.06 * 0.275 + 0.5 * 0.35)); // 0.2415 g = 2.369 N*m
+    // it used to read like a horizontal roll: T_static 2.369 N*m (the shoulder's), radial 12.85 N, tilt 3.63 N*m
+    near(r.joints[2].TstaticModel, G * 0.2415); // the shoulder itself is unchanged
+  });
+  it('a roll as the first joint, and a roll in an arm with no pitch at all, read 0 too', () => {
+    const first = computeArm(chain([['roll', 'cycloidal', 300, 100, 50], ['pitch', 'cycloidal', 400, 200, 100]], 500, 2));
+    near(first.joints[0].TstaticModel, 0, 1e-12); // was 1.079 N*m
+    expect(first.joints[0].verticalAxis).toBe(true);
+    near(first.joints[0].inertia, 0.1 * (0.1 ** 2 + 0.2 ** 2 / 12) + 0.5 * 0.2 ** 2);
+    near(first.joints[0].bearingAxial_N, G * 1.05); // column 50 g + J2 400 g + bar 100 g + payload 500 g
+    near(first.joints[0].bearingTiltMoment_Nm, G * (0.1 * 0.1 + 0.5 * 0.2));
+    const noPitch = computeArm(chain([['roll', 'cycloidal', 300, 100, 50], ['yaw', 'cycloidal', 400, 200, 100]], 500, 2));
+    near(noPitch.joints[0].TstaticModel, 0, 1e-12); // was 1.079 N*m: a vertical stick cannot load a vertical axis
+    near(noPitch.joints[0].inertia, 0, 1e-12);
+    near(noPitch.joints[0].bearingAxial_N, G * 1.05);
+    near(noPitch.joints[0].bearingTiltMoment_Nm, 0, 1e-12);
+  });
+  it('a roll before a column yaw no longer counts the vertical column above it as a lever', () => {
+    // roll, yaw, pitch: the old rule bent everything beyond the yaw (column 120 mm included) 90 degrees about the roll axis
+    const b = computeArm(chain([
+      ['roll', 'cycloidal', 200, 80, 40], ['yaw', 'cycloidal', 300, 120, 60], ['pitch', 'cycloidal', 400, 200, 100],
+    ], 300, 1));
+    near(b.joints[0].TstaticModel, 0, 1e-12);
+    near(b.joints[0].inertia, b.joints[1].inertia); // both are I_z about the same vertical axis
+  });
+  it('a roll after the first pitch keeps the roll rule; helper flags', () => {
+    const c = chain([['yaw', 'cycloidal', 0, 0, 0], ['roll', 'cycloidal', 0, 0, 0], ['pitch', 'cycloidal', 0, 0, 0], ['roll', 'cycloidal', 0, 0, 0], ['pitch', 'cycloidal', 0, 0, 0]], 0);
+    expect(c.joints.map((_, i) => hasPitchUpstream(c.joints, i))).toEqual([false, false, false, true, true]);
+    expect(c.joints.map((_, i) => isVerticalRoll(c.joints, i))).toEqual([false, true, false, false, false]);
+    const rc = computeArm(c);
+    expect(rc.joints.map((j) => j.verticalAxis)).toEqual([true, true, false, false, false]);
+  });
+});
+
+describe('a pitch whose axis an upstream roll or tilted yaw can turn vertical: bearing worst case', () => {
+  it('default arm with a cycloidal wrist: J5 bearing gets the outboard weight as thrust and the reach moment', () => {
+    const a = defaultArmInputs();
+    a.joints[4].drive = 'cycloidal';
+    const r = computeArm(a);
+    const j5 = r.joints[4];
+    expect(j5.tiltedPitch).toBe(true);
+    // outboard of J5: tool 70 g at 55 mm, payload 250 g at 110 mm
+    near(j5.outboardWeight_N, G * 0.32);
+    near(j5.bearingRadial_N, G * 0.32);
+    near(j5.bearingAxial_N, G * 0.32); // J4 rolled 90 degrees: the J5 axis is vertical
+    near(j5.bearingTiltMoment_Nm, G * (0.07 * 0.055 + 0.25 * 0.11)); // 0.3075 N*m, was radial x 15 mm = 0.047 N*m
+    near(j5.TstaticModel, G * 0.03135); // the gravity torque does not change
+    expect(j5.note).toMatch(/turn this pitch axis vertical/);
+    // nothing else changes, and the shoulder and elbow have no roll or tilted yaw upstream
+    const d = computeArm(defaultArmInputs());
+    for (const i of [0, 1, 2, 3]) {
+      for (const k of ['TstaticModel', 'TreqModel', 'Tdes', 'bearingRadial_N', 'bearingAxial_N', 'bearingTiltMoment_Nm'] as const) near(r.joints[i][k], d.joints[i][k], 1e-12, `J${i + 1} ${k}`);
+    }
+    expect(r.joints[1].tiltedPitch).toBe(false);
+    expect(r.joints[2].tiltedPitch).toBe(false);
+    expect(d.joints[4].tiltedPitch).toBe(true); // a servo: flagged, but it has no bearing loads and no note
+    near(d.joints[4].bearingAxial_N + d.joints[4].bearingTiltMoment_Nm, 0, 1e-12);
+    expect(d.notes).toHaveLength(0);
+  });
+  it('the larger of radial x offset and the reach moment: a long link offset can still govern', () => {
+    const a = defaultArmInputs();
+    a.joints[4].drive = 'cycloidal';
+    a.joints[4].linkOffset_mm = 200; // 3.1392 N x 0.2 m = 0.628 N*m > 0.3075 N*m
+    near(computeArm(a).joints[4].bearingTiltMoment_Nm, G * 0.32 * 0.2);
+  });
+  it('a tilted yaw upstream counts, a plain pitch or a column roll upstream does not', () => {
+    const pyp = chain([['pitch', 'cycloidal', 100, 100, 10], ['yaw', 'cycloidal', 100, 100, 10], ['pitch', 'cycloidal', 100, 100, 10]], 100);
+    expect(isTiltedPitch(pyp.joints, 2)).toBe(true);
+    const pp = chain([['pitch', 'cycloidal', 100, 100, 10], ['pitch', 'cycloidal', 100, 100, 10]], 100);
+    expect(isTiltedPitch(pp.joints, 1)).toBe(false);
+    near(computeArm(pp).joints[1].bearingAxial_N, 0, 1e-12);
+    const column = chain([['roll', 'cycloidal', 100, 100, 10], ['pitch', 'cycloidal', 100, 100, 10], ['pitch', 'cycloidal', 100, 100, 10]], 100);
+    expect(isTiltedPitch(column.joints, 1)).toBe(false);
+    expect(isTiltedPitch(column.joints, 2)).toBe(false);
   });
 });

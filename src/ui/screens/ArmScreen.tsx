@@ -17,7 +17,7 @@ import { addJoint, patchJoint } from '../armEdit';
 import { MotionIcon } from '../viz/armSymbols';
 import { JointSlider } from '../viz/JointSlider';
 import { useStore } from '../store';
-import { gearboxOf, presetIdFor, slotLabel } from '../session';
+import { effectiveInputs, loadsFromArm, presetIdFor, slotLabel } from '../session';
 import { usePoseLiveOptional } from '../workbench/poseLive';
 
 const D = defaultArmInputs();
@@ -191,11 +191,20 @@ function PoseAngle({ joint: j, index: i }: { joint: ArmJoint; index: number }) {
 export function TorqueTable({ armInputs, arm, errors, onSelect }: { armInputs: ArmInputs; arm: ArmResult; errors: string[]; onSelect?: (id: string) => void }) {
   const { u, state } = useStore();
   const ok = arm.valid;
-  // motor columns appear once any joint has motor data (the torques used are the arm model's, as listed in this table)
+  // motor columns appear once any joint has motor data. A gearbox joint's motor is checked at the torques its gearbox is
+  // checked with (the arm model's, or its typed ones when "Loads from arm model" is off: tagged "typed"), the same numbers as
+  // the Gearbox page, the summary and the rail; a servo at the arm model's
   const anyMotor = armInputs.joints.some((j) => !!j.motor);
   const motorInfo = arm.joints.map((l, i) => {
     const j = armInputs.joints[i];
-    return ok && j?.motor ? analyzeJointMotor(j, { Treq: l.Treq, Tdes: l.Tdes }, gearboxOf(state, j.id).Zp) : null;
+    if (!ok || !j?.motor) return null;
+    if (j.drive !== 'cycloidal') return analyzeJointMotor(j, { Treq: l.Treq, Tdes: l.Tdes }, null);
+    const eff = effectiveInputs(state, j.id, arm);
+    return analyzeJointMotor(j, { Treq: eff.Treq, Tdes: eff.Tdes }, eff.Zp);
+  });
+  const typedLoads = arm.joints.map((_, i) => {
+    const j = armInputs.joints[i];
+    return ok && !!j?.motor && j.drive === 'cycloidal' && !loadsFromArm(state, j.id, arm);
   });
   const T = (x: number) => u.f('torque', x, { fixed: true });
   const nm = u.sym('torque');
@@ -248,12 +257,12 @@ export function TorqueTable({ armInputs, arm, errors, onSelect }: { armInputs: A
                   {ok ? T(j.Tdes) : DASH}{ok && <Cu>{nm}</Cu>}
                   {ok && j.tdesOverridden && <span className="tag">manual</span>}
                 </td>
-                {anyMotor && <MotorCells info={motorInfo[i]} servo={servo} hasMotor={!!joint?.motor} />}
+                {anyMotor && <MotorCells info={motorInfo[i]} servo={servo} hasMotor={!!joint?.motor} typed={typedLoads[i]} />}
                 <td className="num" data-label="Bearing radial">
-                  {ok && !servo && (j.motion !== 'yaw' || j.tiltedYaw) ? <>{u.f('force', j.bearingRadial_N, { fixed: true })}<Cu>{u.sym('force')}</Cu></> : DASH}
+                  {ok && !servo && !j.verticalAxis ? <>{u.f('force', j.bearingRadial_N, { fixed: true })}<Cu>{u.sym('force')}</Cu></> : DASH}
                 </td>
                 <td className="num" data-label="Bearing axial">
-                  {ok && !servo && j.motion === 'yaw' ? <>{u.f('force', j.bearingAxial_N, { fixed: true })}<Cu>{u.sym('force')}</Cu></> : DASH}
+                  {ok && !servo && (j.verticalAxis || j.tiltedYaw || j.tiltedPitch) ? <>{u.f('force', j.bearingAxial_N, { fixed: true })}<Cu>{u.sym('force')}</Cu></> : DASH}
                 </td>
                 <td className="num" data-label="Bearing tilting moment">
                   {ok && !servo ? <>{T(j.bearingTiltMoment_Nm)}<Cu>{nm}</Cu></> : DASH}
@@ -275,8 +284,11 @@ export function TorqueTable({ armInputs, arm, errors, onSelect }: { armInputs: A
   );
 }
 
-/** The two motor cells of a torque-table row: recommended ratio and margin. */
-function MotorCells({ info, servo, hasMotor }: { info: ReturnType<typeof analyzeJointMotor>; servo: boolean; hasMotor: boolean }) {
+/**
+ * The two motor cells of a torque-table row: recommended ratio and margin. `typed`: the joint's gearbox uses its typed
+ * torques (Loads from arm model off), so these cells do too, not the T_req / T_des of this row.
+ */
+function MotorCells({ info, servo, hasMotor, typed = false }: { info: ReturnType<typeof analyzeJointMotor>; servo: boolean; hasMotor: boolean; typed?: boolean }) {
   const { u } = useStore();
   if (!hasMotor || !info) {
     return (
@@ -305,6 +317,7 @@ function MotorCells({ info, servo, hasMotor }: { info: ReturnType<typeof analyze
     <>
       <td className={`num${bad ? ' flag-fail' : ''}`} data-label="Recommended ratio">
         <span className="strong">{rt.text}</span>
+        {typed && <span className="tag" title="This joint’s gearbox uses its typed torques (Loads from arm model is off), so the motor is checked at those, not at the T_req / T_des of this row.">typed</span>}
         {rt.reason && <small className="cell-sub">{u.text(rt.reason)}</small>}
       </td>
       <td className="num" data-label="Motor margin">
@@ -333,9 +346,13 @@ export function JointArmLoads({ index: i }: { index: number }) {
     { label: 'Model T_req', value: T(l.TreqModel), note: l.treqOverridden ? `manual ${T(l.Treq)} used` : undefined },
   ];
   if (!servo) {
-    if (l.motion !== 'yaw' || l.tiltedYaw) rows.push({ label: 'Output bearing, radial', value: F(l.bearingRadial_N), note: 'outboard weight' });
-    if (l.motion === 'yaw') rows.push({ label: 'Output bearing, axial thrust', value: F(l.bearingAxial_N), note: 'outboard weight' });
-    rows.push({ label: l.motion === 'yaw' ? 'Overturning moment' : 'Bearing tilting moment', value: T(l.bearingTiltMoment_Nm), note: 'information, not checked' });
+    // a vertical axis (base yaw, or a roll with no pitch upstream) carries the weight as thrust; a yaw or pitch whose axis
+    // an upstream joint can turn vertical gets both (worst case)
+    if (!l.verticalAxis) rows.push({ label: 'Output bearing, radial', value: F(l.bearingRadial_N), note: 'outboard weight' });
+    if (l.verticalAxis || l.tiltedYaw || l.tiltedPitch) {
+      rows.push({ label: 'Output bearing, axial thrust', value: F(l.bearingAxial_N), note: l.verticalAxis ? 'outboard weight' : 'outboard weight, axis turned vertical (worst case)' });
+    }
+    rows.push({ label: l.verticalAxis ? 'Overturning moment' : 'Bearing tilting moment', value: T(l.bearingTiltMoment_Nm), note: 'information, not checked' });
   }
   return <DataTable columns={1} rows={rows} />;
 }

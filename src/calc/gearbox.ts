@@ -24,6 +24,7 @@ import {
   standoffRingUnit,
 } from './kernel';
 import {
+  DEFAULT_ROOT_CLEARANCE,
   discEnvelope,
   filletAnalysis,
   FILLET_CLEARANCE_MIN,
@@ -32,6 +33,7 @@ import {
   integralSpecOf,
   ringContactMaterial,
   ringProfile,
+  ROOT_CLEARANCE_WARN,
   toothLength,
   toothRootStress,
 } from './integral';
@@ -94,6 +96,8 @@ export function contactLimits(
 // ---------------------------------------------------------------------------
 
 const fin = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
+/** A length for a message: up to 3 decimals, no trailing zeros. */
+const mm = (x: number) => String(parseFloat(x.toFixed(3)));
 
 function checkMaterial(name: string, m: MaterialProps | undefined, errors: string[]) {
   if (!m) { errors.push(`${name}: material missing`); return; }
@@ -116,6 +120,9 @@ export const GEARBOX_MAX = {
 } as const;
 
 /** Hard input errors (non-empty = cannot compute) and soft warnings. Never throws. */
+/** Start of the "standoff does not fit its hole" error, which depends on e (the solver and advisor probes skip it). */
+export const STANDOFF_FIT_PREFIX = 'Standoff OD ';
+
 export function validateGearboxInputs(inp: GearboxInputs): { errors: string[]; warnings: string[] } {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -146,6 +153,13 @@ export function validateGearboxInputs(inp: GearboxInputs): { errors: string[]; w
     num(inp.rpm, 'Input speed', (x) => x > 0, 'must be > 0 rpm', M.rpm, 'rpm');
     num(inp.reqLifeH, 'Required life', (x) => x >= 0, 'must be >= 0 h', M.hours, 'h');
     if (inp.discShare != null) num(inp.discShare, 'Disc share', (x) => x > 0 && x <= 1, 'must be in (0, 1]');
+    // the discs together carry the whole output torque, so one disc carries at least 1 / discs of it
+    if (fin(inp.discShare) && inp.discShare > 0 && inp.discShare <= 1 && (inp.discs === 1 || inp.discs === 2) &&
+        inp.discShare < 1 / inp.discs - 1e-12) {
+      errors.push(inp.discs === 1
+        ? 'Disc share must be 1 with one disc: a single disc carries the whole torque (leave the field empty for automatic)'
+        : 'Disc share must be at least 0.5 with two discs: together the two discs carry the whole torque');
+    }
     if (inp.RwOverride != null) num(inp.RwOverride, 'Rw override', (x) => x > 0, 'must be > 0 mm', M.Rw, 'mm');
     if (!inp.bearing) errors.push('Bearing ratings missing');
     else {
@@ -201,6 +215,20 @@ export function validateGearboxInputs(inp: GearboxInputs): { errors: string[]; w
     if (!(Rroot > 0)) errors.push('Outer pin circle is too small: lobe root radius <= 0');
     const Rw = inp.RwOverride ?? Rroot - dh / 2 - inp.tMin;
     if (!(Rw > 0)) errors.push('Inner pin circle radius Rw <= 0: geometry infeasible (pins too large for this D)');
+    const pitchChord = 2 * Rp * Math.sin(Math.PI / inp.Zp);
+    if (inp.outerPin.construction !== 'integral' && pitchChord - 2 * inp.rr < -1e-9) {
+      errors.push(`rr = ${mm(inp.rr)} mm is too large: neighbouring outer pins overlap by ${mm(2 * inp.rr - pitchChord)} mm ` +
+        `(${inp.Zp} pins on a ${mm(inp.D)} mm pin circle are ${mm(pitchChord)} mm apart centre to centre). ` +
+        'Use smaller or fewer outer pins, or a larger pin circle D');
+    }
+    if (inp.outerPin.construction === 'boltBushing' && inp.outerPin.shankDia >= 2 * inp.rr) {
+      errors.push(`Bolt shank diameter ${mm(inp.outerPin.shankDia)} mm must be smaller than the bushing OD 2 rr = ${mm(2 * inp.rr)} mm ` +
+        '(the bushing turns on the shank)');
+    }
+    if (inp.innerPin.construction === 'standoff' && inp.innerPin.od >= dh) {
+      errors.push(`${STANDOFF_FIT_PREFIX}${mm(inp.innerPin.od)} mm does not fit its hole in the disc (dh = 2 rw + 2 e = ${mm(dh)} mm). ` +
+        'The standoff is the inner pin: set rw = OD / 2');
+    }
     if (inp.outerPin.construction === 'integral' && K1 < 1) {
       const ig = integralSpecOf(inp.outerPin);
       errors.push(...integralGeometryErrors(inp.Zp, Rp, inp.e, inp.rr, ig.rootClearance, ig.toolRadius));
@@ -219,8 +247,19 @@ export function validateGearboxInputs(inp: GearboxInputs): { errors: string[]; w
       }
       if (standoffGalls(inp)) warnings.push(STANDOFF_GALLING_WARNING);
     }
-    if (inp.outerPin.construction !== 'integral' && 2 * inp.rr > 2 * Rp * Math.sin(Math.PI / inp.Zp) - 1) {
-      warnings.push('Neighbouring outer pins are less than 1 mm apart edge to edge.');
+    if (inp.outerPin.construction !== 'integral' && pitchChord - 2 * inp.rr < 1) {
+      warnings.push(`Neighbouring outer pins nearly touch: ${mm(Math.max(0, pitchChord - 2 * inp.rr))} mm edge to edge (below 1 mm).`);
+    }
+    if (inp.innerPin.construction === 'standoff' && Math.abs(inp.innerPin.od - 2 * inp.rw) > 0.01) {
+      warnings.push(`Standoff OD ${mm(inp.innerPin.od)} mm differs from the inner pin diameter 2 rw = ${mm(2 * inp.rw)} mm: ` +
+        'the hole contact uses rw and the bending uses the OD. Set rw = OD / 2.');
+    }
+    if (inp.outerPin.construction === 'integral') {
+      const c = integralSpecOf(inp.outerPin).rootClearance;
+      if (c < ROOT_CLEARANCE_WARN) {
+        warnings.push(`Root clearance ${mm(c)} mm is below ${ROOT_CLEARANCE_WARN} mm: the disc's farthest reach nearly touches the ` +
+          `housing wall, so a small profile or eccentricity error makes it rub. Use at least ${ROOT_CLEARANCE_WARN} mm (default ${DEFAULT_ROOT_CLEARANCE} mm).`);
+      }
     }
   } catch (err) {
     errors.push(`Input could not be read: ${err instanceof Error ? err.message : String(err)}`);
@@ -287,7 +326,8 @@ function mkCheck(
   let util: number;
   if (!Number.isFinite(value) && value !== Infinity) util = UTIL_CAP;
   else if (kind === 'max') util = limit > 0 ? value / limit : UTIL_CAP;
-  else if (limit <= 0) util = 0;
+  // a minimum of 0 or below (t_min = 0, no required life) has no ratio: at or above it passes, below it fails
+  else if (limit <= 0) util = value >= limit - EPS ? 0 : UTIL_CAP;
   else util = value > 0 ? limit / value : UTIL_CAP;
   if (!(util >= 0)) util = UTIL_CAP;
   util = Math.min(util, UTIL_CAP);
@@ -624,7 +664,6 @@ function analyze(inp: GearboxInputs, res: { npf: number; nth: number }, warnings
   if (g.RwIsOverride && g.ligRoot < inp.tMin - EPS) {
     allWarn.push(`Rw override leaves only ${g.ligRoot.toFixed(2)} mm between the holes and the lobe root.`);
   }
-  if (!integralRing && g.pinClearance < 1) allWarn.push('Outer pins nearly touch: edge clearance below 1 mm.');
   if (integralRing && g.integral && g.integral.filletClearance < FILLET_CLEARANCE_MIN) {
     allWarn.push(g.integral.maxToolRadius > 0
       ? `The tool fillets reach into the disc path: use an end mill of radius at most ${g.integral.maxToolRadius.toFixed(2)} mm, or more root clearance.`

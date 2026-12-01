@@ -12,8 +12,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import spec_checks as sc  # noqa: E402
 
 
-def pin_loads(Zw, Rw, Zc, th):
-    u = np.array([np.cos(th), np.sin(th)])
+def pin_loads(Zw, Rw, Zc, th, sign=1.0):
+    """Sine-law forces on the pins from a disc whose eccentric points along sign*u (second disc: sign -1, so it loads
+    the complementary pins along -u)."""
+    u = sign * np.array([np.cos(th), np.sin(th)])
     chi = 2 * np.pi * np.arange(Zw) / Zw - th / Zc
     tq = Rw * (np.cos(chi) * (-u[1]) - np.sin(chi) * (-u[0]))
     lo = tq < 0
@@ -74,8 +76,10 @@ for Zw, Zp, Rw, L, gap, discs in [(6, 18, 32.9, 6.35, 0.5, 1), (6, 18, 32.3, 6.3
     pc, pp = sc.standoff_ring_unit(Zw, Zp, Rw, L, gap, discs, nth=nth, per_theta=True)
     H = discs * L + (discs + 1) * gap
     for i in range(0, nth, 20):
-        P, r = pin_loads(Zw, Rw, Zp - 1, 2 * np.pi * i / nth)
-        P_list = [(gap + k * (L + gap) + L / 2, P if k == 0 else -P) for k in range(discs)]
+        th = 2 * np.pi * i / nth
+        _, r = pin_loads(Zw, Rw, Zp - 1, th)
+        P_list = [(gap + k * (L + gap) + L / 2, pin_loads(Zw, Rw, Zp - 1, th, 1.0 if k == 0 else -1.0)[0])
+                  for k in range(discs)]
         for tip, val, slope0 in (("clamped", pc[i], True), ("pinned", pp[i], False)):
             fe = fem(P_list, r, H, slope0)
             worst[tip] = max(worst[tip], abs(fe - val) / fe)

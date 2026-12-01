@@ -10,6 +10,7 @@ import {
   defaultArmInputs,
   defaultGearboxInputs,
   jointLabel,
+  migrateOldTrialsDefaults,
   normalizeArmInputs,
   normalizeGearboxInputs,
   validateArmInputs,
@@ -137,12 +138,80 @@ export const defaultAdvisorOptions = (): AdvisorUiOptions => ({
   target: 0.85, ratioVary: false, Dmin: 30, Dmax: 150, minPinClearance: 1, altWindowMm: 15,
 });
 
+// ---------------------------------------------------------------------------
+// Id-keyed maps (gearboxes, locks, toggles, preset base, solver results ...) are plain objects keyed by joint id. A read
+// must never reach Object.prototype (an id such as "constructor" or "toString" would read a function), and a write must
+// stay an own property even for the key "__proto__" (a plain assignment would replace the object's prototype).
+// ---------------------------------------------------------------------------
+
+/** Own-property read of an id-keyed map (undefined when the key is not its own). */
+export function ownGet<T>(map: Readonly<Record<string, T>> | null | undefined, key: string): T | undefined {
+  return map != null && Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
+}
+
+/** Own-property write of an id-keyed map, safe for every key. */
+export function ownSet<T>(map: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(map, key, { value, writable: true, enumerable: true, configurable: true });
+}
+
+/** True for Custom and for every joint of the arm (servo joints too: they keep a hidden gearbox). */
+export function slotExists(s: Pick<Session, 'arm'>, slot: Slot): boolean {
+  return slot === CUSTOM || s.arm.joints.some((j) => j.id === slot);
+}
+
+/**
+ * Ranges of the Design Advisor search options. The session clamps stored values to them (normalizeSession), the Design
+ * Advisor fields show an inline error outside them and the store runs the advisor with clamped values, so what is typed,
+ * what runs and what a reload or an import gives back always agree.
+ */
+export const ADVISOR_OPTION_LIMITS = {
+  target: [0.7, 1.0],
+  Dmin: [10, 400],
+  Dmax: [10, 400],
+  minPinClearance: [0, 20],
+  altWindowMm: [0, 100],
+} as const satisfies Record<string, readonly [number, number]>;
+type AdvisorLimitKey = keyof typeof ADVISOR_OPTION_LIMITS;
+
+const ADVISOR_OPTION_TEXT: Record<AdvisorLimitKey, { name: string; unit: string }> = {
+  target: { name: 'Target utilization', unit: '' },
+  Dmin: { name: 'D min', unit: ' mm' },
+  Dmax: { name: 'D max', unit: ' mm' },
+  minPinClearance: { name: 'Minimum gap between outer pins', unit: ' mm' },
+  altWindowMm: { name: 'Alternatives search window', unit: ' mm' },
+};
+
+/** Inline messages for advisor options outside their range (lengths written in mm, so the unit switch converts them). */
+export function validateAdvisorOptions(o: AdvisorUiOptions): Partial<Record<AdvisorLimitKey, string>> {
+  const out: Partial<Record<AdvisorLimitKey, string>> = {};
+  for (const k of Object.keys(ADVISOR_OPTION_LIMITS) as AdvisorLimitKey[]) {
+    const [lo, hi] = ADVISOR_OPTION_LIMITS[k];
+    const v = o[k];
+    if (!(typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi)) {
+      const t = ADVISOR_OPTION_TEXT[k];
+      out[k] = `${t.name} must be between ${lo}${t.unit} and ${hi}${t.unit}`;
+    }
+  }
+  return out;
+}
+
+/** The options clamped to their ranges: what a reload would give back, and what the advisor runs with. */
+export function clampAdvisorOptions(o: AdvisorUiOptions): AdvisorUiOptions {
+  const d = defaultAdvisorOptions();
+  const out = { ...o };
+  for (const k of Object.keys(ADVISOR_OPTION_LIMITS) as AdvisorLimitKey[]) {
+    const [lo, hi] = ADVISOR_OPTION_LIMITS[k];
+    out[k] = fin(o[k], d[k], lo, hi);
+  }
+  return out;
+}
+
 const isPresetId = (x: unknown): x is JointId => typeof x === 'string' && (JOINT_IDS as readonly string[]).includes(x);
 
 /** The SPEC preset a slot is based on: J1..J4 use their own, an added joint the one it started from (J3 if unknown). */
 export function presetIdFor(slot: Slot, presetBase: Record<string, JointId> = {}): JointId {
   if (isPresetId(slot)) return slot;
-  const b = presetBase[slot];
+  const b = ownGet(presetBase, slot);
   return isPresetId(b) ? b : FALLBACK_PRESET;
 }
 
@@ -153,7 +222,90 @@ export function presetFor(slot: Slot, presetBase: Record<string, JointId> = {}):
 
 /** Stored inputs of a slot; a joint that has none (a transient state) reads as its preset. */
 export function gearboxOf(s: Pick<Session, 'gearboxes' | 'presetBase'>, slot: Slot): GearboxInputs {
-  return s.gearboxes[slot] ?? presetFor(slot, s.presetBase);
+  return ownGet(s.gearboxes, slot) ?? presetFor(slot, s.presetBase);
+}
+
+/** Advisor lock state of a slot (the defaults when it has none). */
+export function locksOf(s: Pick<Session, 'advisorLocks'>, slot: Slot): AdvisorLockState {
+  return ownGet(s.advisorLocks, slot) ?? defaultLockState();
+}
+
+// ---------------------------------------------------------------------------
+// Applying a Design Advisor design (CLAUDE.md Additions 3 and 6)
+// ---------------------------------------------------------------------------
+
+/**
+ * Put an advisor design onto the current gearbox inputs. Only the variables the advisor chooses are taken from the design
+ * (ratio, D, e, pins, Zw, L, discs, bearing and the centre bore, with the Rw override cleared as the design was checked);
+ * everything else (materials, construction, tolerances, loads, speed, life, Kc, wall) stays as it is now, so edits made
+ * after the run survive. A manual disc share is kept while the disc count stays; with a new count it goes back to auto.
+ */
+export function applyAdvisorDesign(g: GearboxInputs, design: GearboxInputs): GearboxInputs {
+  const d = design;
+  return {
+    ...g,
+    Zp: d.Zp, Zw: d.Zw, D: d.D, e: d.e, L: d.L, rr: d.rr, rw: d.rw, Db: d.Db, discs: d.discs, RwOverride: d.RwOverride,
+    discShare: d.discs === g.discs ? g.discShare : d.discShare,
+    outerPin: {
+      ...g.outerPin,
+      shankDia: d.outerPin.shankDia,
+      ...(d.outerPin.standoffId !== undefined ? { standoffId: d.outerPin.standoffId } : {}),
+    },
+    innerPin: { ...g.innerPin, od: d.innerPin.od, bore: d.innerPin.bore },
+    bearing: { ...d.bearing },
+  };
+}
+
+/** True when the gearbox already has every design variable of this advisor design (applying it would change nothing). */
+export function designApplied(g: GearboxInputs, design: GearboxInputs): boolean {
+  const n = applyAdvisorDesign(g, design);
+  return (['Zp', 'Zw', 'D', 'e', 'L', 'rr', 'rw', 'Db', 'discs', 'RwOverride', 'discShare'] as const).every((k) => n[k] === g[k])
+    && n.outerPin.shankDia === g.outerPin.shankDia && n.outerPin.standoffId === g.outerPin.standoffId
+    && n.innerPin.od === g.innerPin.od && n.innerPin.bore === g.innerPin.bore
+    && n.bearing.name === g.bearing.name && n.bearing.C === g.bearing.C && n.bearing.C0 === g.bearing.C0;
+}
+
+// ---------------------------------------------------------------------------
+// One-step undo of an applied change (a fix, the recommended ratio, a clearance): only the fields it changed
+// ---------------------------------------------------------------------------
+
+export interface UndoEntry {
+  slot: Slot;
+  /** The changed top-level fields as they were before (undefined = the field did not exist) */
+  before: Partial<Record<keyof GearboxInputs, unknown>>;
+  /** The same fields right after the change */
+  after: Partial<Record<keyof GearboxInputs, unknown>>;
+}
+
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+/** What an undo needs: the top-level fields a change touched, before and after. */
+export function undoEntryFor(slot: Slot, before: GearboxInputs, after: GearboxInputs): UndoEntry {
+  const b: UndoEntry['before'] = {};
+  const a: UndoEntry['after'] = {};
+  const keys = new Set([...Object.keys(before), ...Object.keys(after)]) as Set<keyof GearboxInputs>;
+  for (const k of keys) {
+    if (same(before[k], after[k])) continue;
+    b[k] = before[k];
+    a[k] = after[k];
+  }
+  return { slot, before: b, after: a };
+}
+
+/**
+ * Undo a change on the current inputs: every field it changed goes back, unless that field was edited again since (then
+ * the newer value stays). `reverted` / `kept` list the fields.
+ */
+export function revertUndo(g: GearboxInputs, u: UndoEntry): { next: GearboxInputs; reverted: string[]; kept: string[] } {
+  const next = { ...g } as Record<string, unknown>;
+  const reverted: string[] = [];
+  const kept: string[] = [];
+  for (const k of Object.keys(u.after) as (keyof GearboxInputs)[]) {
+    if (!same(g[k], u.after[k])) { kept.push(k); continue; }
+    if (u.before[k] === undefined) delete next[k]; else next[k] = u.before[k];
+    reverted.push(k);
+  }
+  return { next: next as unknown as GearboxInputs, reverted, kept };
 }
 
 export function defaultSession(): Session {
@@ -198,33 +350,34 @@ export function reconcileSession(s: Session): Session {
   const advisorLocks: Record<Slot, AdvisorLockState> = {};
   const useArmLoads: Record<string, boolean> = {};
   const presetBase: Record<string, JointId> = {};
+  // own properties only, so an id that is also an Object.prototype name ("constructor") gets its own entries
   for (const [k, v] of Object.entries(s.gearboxes)) {
-    if (k === CUSTOM || ids.has(k)) gearboxes[k] = v; else changed = true;
+    if (k === CUSTOM || ids.has(k)) ownSet(gearboxes, k, v); else changed = true;
   }
   for (const [k, v] of Object.entries(s.advisorLocks)) {
-    if (k === CUSTOM || ids.has(k)) advisorLocks[k] = v; else changed = true;
+    if (k === CUSTOM || ids.has(k)) ownSet(advisorLocks, k, v); else changed = true;
   }
   for (const [k, v] of Object.entries(s.useArmLoads)) {
-    if (ids.has(k)) useArmLoads[k] = v; else changed = true;
+    if (ids.has(k)) ownSet(useArmLoads, k, v); else changed = true;
   }
   for (const [k, v] of Object.entries(s.presetBase)) {
-    if (ids.has(k) && !isPresetId(k)) presetBase[k] = v; else changed = true;
+    if (ids.has(k) && !isPresetId(k)) ownSet(presetBase, k, v); else changed = true;
   }
   let arm: ArmResult | null = null;
   for (const j of cyc) {
-    if (!gearboxes[j.id]) {
+    if (!ownGet(gearboxes, j.id)) {
       arm = arm ?? computeArm(s.arm);
       const load = arm.joints.find((x) => x.joint === j.id);
       const base = isPresetId(j.id) ? j.id : closestPresetId(arm.valid ? load?.Treq : null);
-      if (!isPresetId(j.id)) presetBase[j.id] = base;
-      gearboxes[j.id] = structuredClone(PRESETS[base]);
+      if (!isPresetId(j.id)) ownSet(presetBase, j.id, base);
+      ownSet(gearboxes, j.id, structuredClone(PRESETS[base]));
       changed = true;
     }
-    if (!advisorLocks[j.id]) { advisorLocks[j.id] = defaultLockState(); changed = true; }
-    if (typeof useArmLoads[j.id] !== 'boolean') { useArmLoads[j.id] = true; changed = true; }
+    if (!ownGet(advisorLocks, j.id)) { ownSet(advisorLocks, j.id, defaultLockState()); changed = true; }
+    if (typeof ownGet(useArmLoads, j.id) !== 'boolean') { ownSet(useArmLoads, j.id, true); changed = true; }
   }
-  if (!gearboxes[CUSTOM]) { gearboxes[CUSTOM] = structuredClone(presetFor(CUSTOM)); changed = true; }
-  if (!advisorLocks[CUSTOM]) { advisorLocks[CUSTOM] = defaultLockState(); changed = true; }
+  if (!ownGet(gearboxes, CUSTOM)) { ownSet(gearboxes, CUSTOM, structuredClone(presetFor(CUSTOM))); changed = true; }
+  if (!ownGet(advisorLocks, CUSTOM)) { ownSet(advisorLocks, CUSTOM, defaultLockState()); changed = true; }
   const slots = slotsOfArm(s.arm);
   let selected = s.selected;
   if (!slots.includes(selected)) { selected = slots[0]; changed = true; }
@@ -260,12 +413,12 @@ export function normalizeSession(raw: unknown, base: Session = defaultSession())
     const ids = new Set(out.arm.joints.map((j) => j.id));
     const valid = (k: string) => k === CUSTOM || ids.has(k);
     if (isObj(raw.presetBase)) {
-      for (const [k, v] of Object.entries(raw.presetBase)) if (ids.has(k) && !isPresetId(k) && isPresetId(v)) out.presetBase[k] = v;
+      for (const [k, v] of Object.entries(raw.presetBase)) if (ids.has(k) && !isPresetId(k) && isPresetId(v)) ownSet(out.presetBase, k, v);
     }
     if (isObj(raw.gearboxes)) {
       for (const s of Object.keys(raw.gearboxes)) {
         if (!valid(s)) continue; // a joint the arm no longer has
-        const g = raw.gearboxes[s];
+        const g = ownGet(raw.gearboxes, s);
         if (g !== undefined) {
           const n = normalizeGearboxInputs(g);
           // a missing or garbled geometry/load field falls back to this joint's preset, not the generic default
@@ -274,13 +427,13 @@ export function normalizeSession(raw: unknown, base: Session = defaultSession())
           for (const k of ['D', 'e', 'Treq', 'Tdes', 'discs'] as const) {
             if (!(typeof have[k] === 'number' && Number.isFinite(have[k]))) n[k] = p[k];
           }
-          out.gearboxes[s] = n;
+          ownSet(out.gearboxes, s, n);
         }
       }
     }
     if (isObj(raw.useArmLoads)) {
       for (const j of Object.keys(raw.useArmLoads)) {
-        if (ids.has(j) && typeof raw.useArmLoads[j] === 'boolean') out.useArmLoads[j] = raw.useArmLoads[j] as boolean;
+        if (ids.has(j) && typeof raw.useArmLoads[j] === 'boolean') ownSet(out.useArmLoads, j, raw.useArmLoads[j] as boolean);
       }
     }
     if (typeof raw.selected === 'string' && valid(raw.selected)) out.selected = raw.selected;
@@ -288,12 +441,12 @@ export function normalizeSession(raw: unknown, base: Session = defaultSession())
       const a = raw.advisor;
       const d = defaultAdvisorOptions();
       out.advisor = {
-        target: fin(a.target, d.target, 0.7, 1.0),
+        target: fin(a.target, d.target, ...ADVISOR_OPTION_LIMITS.target),
         ratioVary: typeof a.ratioVary === 'boolean' ? a.ratioVary : d.ratioVary,
-        Dmin: fin(a.Dmin, d.Dmin, 10, 400),
-        Dmax: fin(a.Dmax, d.Dmax, 10, 400),
-        minPinClearance: fin(a.minPinClearance, d.minPinClearance, 0, 20),
-        altWindowMm: fin(a.altWindowMm, d.altWindowMm, 0, 100),
+        Dmin: fin(a.Dmin, d.Dmin, ...ADVISOR_OPTION_LIMITS.Dmin),
+        Dmax: fin(a.Dmax, d.Dmax, ...ADVISOR_OPTION_LIMITS.Dmax),
+        minPinClearance: fin(a.minPinClearance, d.minPinClearance, ...ADVISOR_OPTION_LIMITS.minPinClearance),
+        altWindowMm: fin(a.altWindowMm, d.altWindowMm, ...ADVISOR_OPTION_LIMITS.altWindowMm),
       };
     }
     // Locks: sessions saved before they existed have none (every joint gets the defaults). Their old "let ratio vary"
@@ -301,12 +454,12 @@ export function normalizeSession(raw: unknown, base: Session = defaultSession())
     const legacyVary = isObj(raw.advisor) && raw.advisor.ratioVary === true;
     const cycIds = new Set(gearboxJoints(out.arm).map((j) => j.id));
     for (const sl of [...ids, CUSTOM]) {
-      const have = isObj(raw.advisorLocks) ? raw.advisorLocks[sl] : undefined;
+      const have = isObj(raw.advisorLocks) ? ownGet(raw.advisorLocks, sl) : undefined;
       if (have === undefined && sl !== CUSTOM && !cycIds.has(sl)) continue; // a servo joint has no advisor state of its own
-      if (have === undefined && out.advisorLocks[sl] && !legacyVary) continue;
+      if (have === undefined && ownGet(out.advisorLocks, sl) && !legacyVary) continue;
       const st = normalizeLockState(have, defaultLockState());
       if (have === undefined && legacyVary) st.on.Zp = false;
-      out.advisorLocks[sl] = st;
+      ownSet(out.advisorLocks, sl, st);
     }
     if (isObj(raw.hintsSeen)) {
       const h: Record<string, boolean> = {};
@@ -330,6 +483,23 @@ export function normalizeSession(raw: unknown, base: Session = defaultSession())
 export const DXF_OPTIONS_KEY = 'cycloid-calc-dxf-options-v1';
 /** Set once the stored DXF clearances have been moved into the gearbox inputs. */
 export const TOLERANCE_MIGRATED_KEY = 'cgd.tolerance-migrated.v1';
+/** Set once the old 400-build Monte Carlo default of the stored session has moved to today's default. */
+export const TRIALS_MIGRATED_KEY = 'cgd.trials-migrated.v1';
+
+/**
+ * Once per browser: a stored spec still on the old 400-build default gets today's default. Guarded by a flag, so a 400
+ * typed afterwards sticks. Imported files are taken as they are.
+ */
+function migrateTrialsOnce(s: Session): Session {
+  try {
+    if (window.localStorage.getItem(TRIALS_MIGRATED_KEY)) return s;
+    window.localStorage.setItem(TRIALS_MIGRATED_KEY, '1');
+    const gearboxes = migrateOldTrialsDefaults(s.gearboxes);
+    return gearboxes === s.gearboxes ? s : { ...s, gearboxes };
+  } catch {
+    return s;
+  }
+}
 
 /**
  * Before Addition 13 the DXF panel held the profile clearance, the pin hole clearance and the disc hole clearance as its
@@ -351,7 +521,7 @@ export function migrateDxfTolerance(s: Session, dxfRaw: unknown): Session {
     if (pc != null) t.profileClearance = pc;
     if (ph != null) t.holePlay = ph / 2;
     if (dh != null) t.innerHoleClearance = dh;
-    gearboxes[k] = { ...g, tolerance: t };
+    ownSet(gearboxes, k, { ...g, tolerance: t });
     changed = true;
   }
   return changed ? { ...s, gearboxes } : s;
@@ -374,6 +544,7 @@ export function loadSession(): Session {
   } catch {
     return defaultSession();
   }
+  s = migrateTrialsOnce(s);
   // once: later gearboxes (new joints) start from the default spec, not from the old DXF options
   try {
     if (window.localStorage.getItem(TOLERANCE_MIGRATED_KEY)) return s;
@@ -453,7 +624,7 @@ export function importSession(text: string, current: Session): ImportOutcome {
   const armErr = validateArmInputs(merged.arm).errors;
   if (armErr.length) issues.push(`Arm: ${armErr[0]}`);
   for (const s of slotsOf(merged)) {
-    const e = validateGearboxInputs(merged.gearboxes[s]).errors;
+    const e = validateGearboxInputs(gearboxOf(merged, s)).errors;
     if (e.length) issues.push(`${slotLabel(merged.arm, s)}: ${e[0]}`);
   }
   return { ok: true, session: merged, issues };
@@ -468,7 +639,7 @@ export function computeArmResult(arm: ArmInputs): ArmResult {
 }
 
 /** True when the "loads from arm" toggle of a slot is on (Custom is always manual). */
-export const armToggle = (s: Pick<Session, 'useArmLoads'>, slot: Slot): boolean => slot !== CUSTOM && s.useArmLoads[slot] !== false;
+export const armToggle = (s: Pick<Session, 'useArmLoads'>, slot: Slot): boolean => slot !== CUSTOM && ownGet(s.useArmLoads, slot) !== false;
 
 /** True when this slot takes T_req / T_des from the arm model right now. */
 export function loadsFromArm(s: Session, slot: Slot, arm: ArmResult): boolean {

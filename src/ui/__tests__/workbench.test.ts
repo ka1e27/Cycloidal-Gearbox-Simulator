@@ -117,12 +117,15 @@ describe('joint status dots', () => {
     expect(jointStatus(bad, computeArmResult(bad.arm), bad.arm.joints[2], 2)).toMatchObject({ kind: 'fail', word: 'INVALID' });
   });
 
-  it('the rail: Arm, one row per joint with motion, drive tag and a labelled dot, the selected row marked, then Summary and Custom', () => {
+  it('the rail: Arm, one row per joint with motion, drive tag and its status in words, the selected row marked, then Summary and Custom', () => {
     const html = render(defaultSession(), () => h(Rail));
     const t = text(html);
     expect(t).toContain('Arm');
     for (const n of ['J1', 'J2', 'J3', 'J4', 'J5']) expect(t).toContain(n);
-    expect(html.match(/class="rail-dot dot-/g)).toHaveLength(5);
+    // the status is spelled out under each name (never colour alone), with the gearbox utilization
+    expect(html.match(/class="rail-st st-/g)).toHaveLength(5);
+    expect(t).toMatch(/shoulder pitch\s*gear\s*MARGINAL 0\.9\d/);
+    expect(t).toContain('NO SERVO DATA');
     expect(html).toMatch(/aria-current="true"[^>]*aria-label="J2 shoulder pitch, Pitch, Cycloidal, status marginal"/);
     expect(html).toMatch(/title="J2 shoulder pitch: gearbox MARGINAL/);
     expect(t).toMatch(/servo/i);
@@ -196,5 +199,60 @@ describe('inspector', () => {
     s.wb = { ...s.wb, sel: 'J6', open: { design: true } };
     const t = text(insp(s));
     expect(t).toContain('Started from a preset');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Review fixes: status never colour alone (strip, collapsed rail), FIX on the name line, inspector resilience
+// ---------------------------------------------------------------------------
+import { sectionSummary } from '../workbench/sections';
+import { makeU } from '../units';
+
+describe('joint status is never colour alone', () => {
+  it('the narrow strip writes a short status next to each colour square, with the utilization of a gearbox', () => {
+    const html = render(defaultSession(), () => h(JointStrip));
+    expect(html.match(/class="strip-st st-/g)).toHaveLength(5);
+    const t = text(html);
+    expect(t).toMatch(/J2 ! 0\.9\d/);
+    expect(t).toMatch(/J5 –/);
+  });
+
+  it('the collapsed rail writes OK / ! / FAIL / – next to each square', () => {
+    const s = defaultSession();
+    s.wb = { ...s.wb, railCollapsed: true };
+    const html = render(s, () => h(Rail));
+    expect(html.match(/class="rail-short st-/g)).toHaveLength(5);
+    expect(text(html)).toMatch(/J2 !/);
+  });
+
+  it('expanded rows keep the name (and the FIX mark) on the first line and the drive and status words on the second', () => {
+    const html = render(defaultSession(), () => h(Rail));
+    expect(html).toMatch(/<span class="rail-line1"><span class="rail-name">shoulder pitch<\/span>/);
+    expect(html).not.toMatch(/class="rail-meta">[^]*?rail-fixmark[^]*?<\/span><\/span><\/button>/);
+  });
+});
+
+describe('the inspector copes with odd joint ids and broken summaries', () => {
+  it('a saved session with a joint whose id is an Object.prototype name loads, and every joint renders its inspector', () => {
+    const s = defaultSession();
+    const joints = s.arm.joints.map((j) => (j.id === 'J2' ? { ...j, id: 'constructor' } : j));
+    const t0 = reconcileSession({ ...s, arm: { ...s.arm, joints }, wb: { ...s.wb, sel: 'constructor', open: { design: true } } });
+    // the store loads it through normalizeSession (the arm normalizer may give the joint a new id)
+    const loaded = normalizeSession(JSON.parse(JSON.stringify(t0)));
+    for (const j of loaded.arm.joints) {
+      const html = render(t0, () => h(Inspector, { bodies: EAGER_BODIES, sel: j.id }));
+      if (j.drive === 'cycloidal') expect(text(html), j.id).toContain('Pin circle diameter');
+    }
+  });
+
+  it('a summary that cannot be worked out reads as a dash instead of throwing', () => {
+    const s = defaultSession();
+    const x = { state: s, arm: computeArmResult(s.arm), u: makeU(s.units), advisorRun: { status: 'idle' as const, slot: null, progress: null, result: null, key: '', usedTarget: 0.85 }, solverMemo: {}, discDeg: 0 };
+    const broken = { sel: 'J2', joint: s.arm.joints[1], index: 1, slot: 'J2', sm: {} as never };
+    expect(() => sectionSummary('checks', broken, x)).not.toThrow();
+    expect(sectionSummary('checks', broken, x)).toBe('—');
+    // an id-keyed lookup with a prototype name reads nothing
+    const odd = { sel: 'constructor', joint: null, index: -1, slot: 'constructor', sm: { eff: s.gearboxes.J2 } as never };
+    expect(sectionSummary('solver', odd, x)).toBe('not run');
   });
 });

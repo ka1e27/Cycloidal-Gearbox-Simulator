@@ -477,7 +477,7 @@ export function GearboxInputsPanel({ slot, eff, result, part = 'all' }: { slot: 
 
         <h4 className="subgroup-h">{integral ? 'Ring (machined into the housing)' : shoulder ? 'Outer pins (shoulder bolts)' : standoffRing ? 'Outer pins (round standoffs)' : 'Outer pins (ring)'}</h4>
         <FieldRow label="Construction" help={integral ? HELP.integralRing : shoulder ? HELP.shoulderBolt : standoffRing ? HELP.outerStandoff : HELP.outerConstruction} stacked>
-          <Segmented label="Outer pin construction" value={g.outerPin.construction} fullWidth
+          <Segmented label="Outer pin construction" value={g.outerPin.construction} fullWidth wrap
             onChange={setConstruction}
             options={[
               { value: 'boltBushing', label: 'Bolt + bushing' },

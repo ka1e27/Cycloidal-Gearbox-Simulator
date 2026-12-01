@@ -1,11 +1,15 @@
 // SPEC.md minimum-size solver: sweep D (30..120 mm, 1 mm) and K1 (0.40..0.85, 0.025; e = K1*Rp/Zp),
 // skip geometrically infeasible or cusp cases, score = max utilization of the four contact checks.
 // Reports the smallest D with score <= 1, its best e, and the geometric floor.
+// Geometrically infeasible: Rw <= 0, a ligament below t_min, outer pins that overlap (edge gap < 0), or an integral ring
+// that cannot be machined (integralGeometryErrors: teeth that do not stand out or reach the wall, merged tooth bases, a
+// tool that does not fit between two teeth).
 
 import { computeProfile, ringUnit } from './kernel';
-import { contactLimits, deriveGeometry, discShareOf, validateGearboxInputs, DEFAULT_NPF, DEFAULT_NTH } from './gearbox';
+import { contactLimits, deriveGeometry, discShareOf, validateGearboxInputs, DEFAULT_NPF, DEFAULT_NTH, STANDOFF_FIT_PREFIX } from './gearbox';
 import { effectiveModulus } from './materials';
-import { ringContactMaterial } from './integral';
+import { integralGeometryErrors, integralSpecOf, ringContactMaterial, type IntegralSpec } from './integral';
+import { withResolvedKc } from './toleranceKc';
 import { now, runAsync, runSync, SLICE_MS, type RunHooks } from './runner';
 import type { GearboxInputs } from './types';
 
@@ -21,6 +25,11 @@ export interface SolverOptions {
   nthScreen?: number;
   npfFull?: number;
   nthFull?: number;
+  /**
+   * Tolerance Kc of the inputs when `useToleranceKc` is on (the worker client sends the main thread's cached value; null /
+   * missing = this thread's cache, else the typed Kc). The sweep holds these factors fixed, like the advisor and the fixes.
+   */
+  toleranceKc?: { Kc: number; KcLife: number } | null;
 }
 
 export interface SolverProgress {
@@ -81,8 +90,11 @@ interface Ctx {
   limIn: { strength: number; life: number };
   sStr: number;
   sLife: number;
+  /** Integral ring: its machining fields (the geometry must be machinable); null for pins */
+  integral: IntegralSpec | null;
 }
 
+/** `inp` must already carry the load concentration factors in effect (withResolvedKc). */
 function makeCtx(inp: GearboxInputs): Ctx {
   const s = discShareOf(inp.discs, inp.discShare);
   return {
@@ -93,6 +105,7 @@ function makeCtx(inp: GearboxInputs): Ctx {
     limIn: contactLimits(inp.discMaterial, inp.innerPin.material),
     sStr: Math.sqrt(inp.Kc * inp.Tdes * s),
     sLife: Math.sqrt(inp.KcLife * inp.Treq * s),
+    integral: inp.outerPin.construction === 'integral' ? integralSpecOf(inp.outerPin) : null,
   };
 }
 
@@ -106,7 +119,16 @@ interface PointEval {
 function evalPoint(c: Ctx, D: number, e: number, npf: number, nth: number, needScore: boolean): PointEval {
   const inp = c.inp;
   const g = deriveGeometry({ ...inp, D, e, RwOverride: null });
-  const geoOk = g.Rroot > 0 && g.Rw > 0 && g.ligBore >= inp.tMin - EPS && g.ligHoles >= inp.tMin - EPS;
+  let geoOk = g.Rroot > 0 && g.Rw > 0 && g.ligBore >= inp.tMin - EPS && g.ligHoles >= inp.tMin - EPS;
+  if (geoOk) {
+    geoOk = c.integral
+      // a machined ring has no pins: the teeth must be machinable instead
+      ? integralGeometryErrors(inp.Zp, g.Rp, e, inp.rr, c.integral.rootClearance, c.integral.toolRadius).length === 0
+      // neighbouring outer pins must not overlap
+      : g.pinClearance >= 0;
+  }
+  // an inner standoff must fit its hole (dh = 2 rw + 2 e), as checkGearbox requires
+  if (geoOk && inp.innerPin.construction === 'standoff' && inp.innerPin.od >= g.dh) geoOk = false;
   if (!geoOk) return { geoOk: false, cusp: false, score: Infinity };
   if (!needScore) {
     const p = computeProfile(inp.Zp, g.Rp, e, inp.rr, npf);
@@ -141,7 +163,8 @@ function* solveGen(inputs: GearboxInputs, o: SolverOptions): Generator<SolverPro
 
   const npfS = o.npfScreen ?? 1500, nthS = o.nthScreen ?? 120;
   const npfF = o.npfFull ?? DEFAULT_NPF, nthF = o.nthFull ?? DEFAULT_NTH;
-  const ctx = makeCtx(inputs);
+  // "use tolerance Kc": the sweep runs with the factors the checks use (held fixed, as the advisor and the fixes do)
+  const ctx = makeCtx(withResolvedKc(inputs, o.toleranceKc));
   const Zp = inputs.Zp;
 
   const K1s: number[] = [];
@@ -227,7 +250,8 @@ function validateGearboxInputsForSolver(inp: GearboxInputs): { errors: string[];
   try {
     const probe = { ...inp, D: 400, e: 0.5, RwOverride: null };
     const v = validateGearboxInputs(probe);
-    return { errors: v.errors, warnings: [] };
+    // whether a standoff fits its hole depends on e (dh = 2 rw + 2 e): the sweep checks it at every e instead
+    return { errors: v.errors.filter((m) => !m.startsWith(STANDOFF_FIT_PREFIX)), warnings: [] };
   } catch (err) {
     return { errors: [`Input could not be read: ${err instanceof Error ? err.message : String(err)}`], warnings: [] };
   }

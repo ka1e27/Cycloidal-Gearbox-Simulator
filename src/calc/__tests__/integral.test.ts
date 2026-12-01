@@ -83,6 +83,18 @@ describe('integral ring geometry', () => {
       .toContain('Outer pin construction must be boltBushing, solid, shoulderBolt, standoff or integral');
   });
 
+  it('a root clearance below 0.1 mm is warned (the disc nearly touches the housing wall); a negative one is an error', () => {
+    const rootWarn = (c: number) => checkGearbox(integral(J2, { rootClearance: c })).warnings.filter((w) => w.startsWith('Root clearance'));
+    expect(rootWarn(0)).toEqual([
+      'Root clearance 0 mm is below 0.1 mm: the disc\'s farthest reach nearly touches the housing wall, so a small profile or eccentricity error makes it rub. Use at least 0.1 mm (default 0.3 mm).']);
+    expect(rootWarn(0.05)).toHaveLength(1);
+    expect(checkGearbox(integral(J2, { rootClearance: 0 })).valid).toBe(true);
+    for (const c of [0.1, 0.3, 0.5]) expect(rootWarn(c), String(c)).toEqual([]);
+    // pins (not integral) never get it, whatever the stored value
+    expect(checkGearbox({ ...J2, outerPin: { ...J2.outerPin, rootClearance: 0 } }).warnings.some((w) => w.startsWith('Root clearance'))).toBe(false);
+    expect(validateGearboxInputs(integral(J2, { rootClearance: -0.01 })).errors).toContain('Root clearance must be >= 0 mm');
+  });
+
   it('teeth stand out of the wall and do not merge at the root for the presets', () => {
     for (const g of [J2i, J3i]) {
       const d = checkGearbox(g).derived;
@@ -245,8 +257,10 @@ describe('integral advisor', () => {
         if (alt) expect(alt.result.maxUtilization).toBeLessThanOrEqual(0.85 + 1e-9);
       }
     }
-    // reference numbers (this machine, 2026-10): J2 55.7 vs 75 mm, J3 45.8 vs 55 mm
-    expect(found.J2[0]).toBeCloseTo(55.7, 1);
+    // reference numbers (this machine, 2026-11): J2 56.1 vs 75 mm, J3 45.8 vs 55 mm. J2 (two discs) was 55.7 while the
+    // tied-ring model had the second disc push the same inner pins backwards; with the complementary pins the 55.7 mm
+    // pick's inner pin bending is above the target
+    expect(found.J2[0]).toBeCloseTo(56.075, 1);
     expect(found.J3[0]).toBeCloseTo(45.83, 1);
   }, 60000);
 

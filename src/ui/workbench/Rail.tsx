@@ -27,6 +27,34 @@ function Dot({ st }: { st: JointStatus | undefined }) {
   return <span className={`rail-dot dot-${st?.kind ?? 'neutral'}`} aria-hidden="true" />;
 }
 
+/** Short status for the collapsed rail and the narrow strip, so the colour never carries it alone: OK, !, FAIL, –. */
+export const STATUS_SHORT: Record<JointStatus['kind'], string> = { ok: 'OK', marginal: '!', fail: 'FAIL', neutral: '–' };
+
+function ShortStatus({ st, util, className }: { st: JointStatus | undefined; util?: boolean; className: string }) {
+  if (!st) return null;
+  const u = util && st.util != null ? ` ${st.util.toFixed(2)}` : '';
+  return <span className={`${className} st-${st.kind}`} aria-hidden="true">{STATUS_SHORT[st.kind]}{u}</span>;
+}
+
+/** The row button of a joint (or the Arm item) by id, without putting the id into a CSS selector. */
+function rowButton(list: HTMLElement | null, id: string): HTMLButtonElement | null {
+  if (!list) return null;
+  for (const b of Array.from(list.querySelectorAll<HTMLButtonElement>('button[data-row]'))) if (b.dataset.row === id) return b;
+  return null;
+}
+
+/** Status in words under the joint name (never colour alone): "■ MARGINAL 0.95", "■ SERVO OK", "■ MOTOR TOO WEAK". */
+function RailStatus({ st }: { st: JointStatus | undefined }) {
+  if (!st) return null;
+  const word = st.fromMotor ? `MOTOR ${st.word}` : st.word;
+  return (
+    <span className={`rail-st st-${st.kind}`} aria-hidden="true">
+      <i className="st-sq" />
+      <span className="rail-st-word">{word}{st.util != null ? ` ${st.util.toFixed(2)}` : ''}</span>
+    </span>
+  );
+}
+
 export function Rail() {
   const { state, selectItem, setStage, patchWb, updateArm } = useStore();
   const statuses = useJointStatuses();
@@ -41,8 +69,7 @@ export function Rail() {
   // keep keyboard focus on a row that moved (reordering re-renders the list)
   useEffect(() => {
     if (!focusId) return;
-    const el = listRef.current?.querySelector<HTMLButtonElement>(`[data-row="${focusId}"]`);
-    el?.focus();
+    rowButton(listRef.current, focusId)?.focus();
     setFocusId(null);
   }, [focusId, joints]);
 
@@ -84,6 +111,12 @@ export function Rail() {
     if (sel === j.id && next) selectItem(next.id);
     updateArm((x) => removeJoint(x, j.id));
     setConfirm(null);
+    // the removed row had the focus: hand it to the row that is selected now (the neighbour, or the one that was)
+    setFocusId(sel === j.id ? (next?.id ?? 'arm') : rowIds.includes(sel) ? sel : 'arm');
+  };
+  const cancelRemove = (j: ArmJoint) => {
+    setConfirm(null);
+    setFocusId(j.id);
   };
 
   return (
@@ -117,10 +150,19 @@ export function Rail() {
                 aria-label={`J${i + 1} ${name}, ${MOTION_LABEL[j.motion]}, ${DRIVE_LABEL[j.drive]}, status ${st ? `${st.word.toLowerCase()}` : STATUS_WORD_LOWER.neutral}`}>
                 <span className="rail-pos mono">J{i + 1}</span>
                 <MotionIcon motion={j.motion} size={18} />
-                {!collapsed && <span className="rail-name">{name}</span>}
-                {!collapsed && <span className={`rail-tag${j.drive === 'servo' ? ' is-servo' : ''}`}>{j.drive === 'servo' ? 'servo' : 'gear'}</span>}
-                {j.drive === 'cycloidal' && <FixMark slot={j.id} st={st} />}
-                <Dot st={st} />
+                {collapsed ? <><Dot st={st} /><ShortStatus st={st} className="rail-short" /></> : (
+                  <span className="rail-text">
+                    {/* the FIX mark sits after the name, so the status line below always has room for "MARGINAL 0.95" */}
+                    <span className="rail-line1">
+                      <span className="rail-name">{name}</span>
+                      {j.drive === 'cycloidal' && <FixMark slot={j.id} st={st} />}
+                    </span>
+                    <span className="rail-meta">
+                      <span className={`rail-tag${j.drive === 'servo' ? ' is-servo' : ''}`}>{j.drive === 'servo' ? 'servo' : 'gear'}</span>
+                      <RailStatus st={st} />
+                    </span>
+                  </span>
+                )}
               </button>
               {!collapsed && (
                 <RowMenu index={i} n={joints.length} open={menuFor === j.id} setOpen={(o) => setMenuFor(o ? j.id : null)}
@@ -153,7 +195,7 @@ export function Rail() {
           </button>
         </li>
       </ul>
-      {confirm && <RemoveDialog joint={confirm} index={joints.findIndex((x) => x.id === confirm.id)} onCancel={() => setConfirm(null)} onConfirm={() => doRemove(confirm)} />}
+      {confirm && <RemoveDialog joint={confirm} index={joints.findIndex((x) => x.id === confirm.id)} onCancel={() => cancelRemove(confirm)} onConfirm={() => doRemove(confirm)} />}
     </nav>
   );
 }
@@ -232,7 +274,7 @@ function RemoveDialog({ joint: j, index: i, onCancel, onConfirm }: { joint: ArmJ
   );
 }
 
-/** Narrow screens: the joints as a strip of chips under the header (Arm, J1..Jn with status dots, Custom). */
+/** Narrow screens: the joints as a strip of chips under the header (Arm, J1..Jn with their status, Custom). */
 export function JointStrip() {
   const { state, selectItem, openSection } = useStore();
   const statuses = useJointStatuses();
@@ -249,6 +291,7 @@ export function JointStrip() {
       {extra}
       <span className="mono">{text}</span>
       {st && <Dot st={st} />}
+      <ShortStatus st={st} util className="strip-st" />
     </button>
   );
   return (

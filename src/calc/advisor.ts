@@ -35,6 +35,7 @@ import {
   DEFAULT_NTH,
   GEARBOX_MAX,
   innerPinSupportOf,
+  STANDOFF_FIT_PREFIX,
   UTIL_CAP,
 } from './gearbox';
 import {
@@ -69,12 +70,17 @@ export const ADVISOR_LOCK_KEYS: readonly AdvisorLockKey[] = [
   'Zp', 'D', 'e', 'outerPin', 'innerPin', 'Zw', 'L', 'discs', 'bearing',
 ];
 
+/** The catalog an outer pin index points into: OUTER_PIN_OPTIONS, SHOULDER_BOLT_OPTIONS or OUTER_STANDOFF_OPTIONS. */
+export type OuterPinFamily = 'pin' | 'shoulder' | 'standoff';
+
 /**
- * Outer pin: a catalog entry (index into OUTER_PIN_OPTIONS; for a shoulder bolt, into SHOULDER_BOLT_OPTIONS) or a custom
- * OD (+ bolt shank for bolt + bushing).
+ * Outer pin: a catalog entry (index into OUTER_PIN_OPTIONS; for a shoulder bolt, into SHOULDER_BOLT_OPTIONS; for an outer
+ * standoff, into OUTER_STANDOFF_OPTIONS) or a custom OD (+ bolt shank for bolt + bushing). The advisor always reads the
+ * index in the catalog of `inputs.outerPin.construction`; `family` is bookkeeping for the UI (which catalog the index was
+ * taken from, so a stored lock can follow a change of construction) and is ignored here.
  */
 export type OuterPinLock =
-  | { kind: 'catalog'; index: number }
+  | { kind: 'catalog'; index: number; family?: OuterPinFamily }
   | { kind: 'custom'; od: number; shank: number };
 
 /** Inner pin: a catalog entry (index into INNER_PIN_OPTIONS) or a custom OD / bore (bore used by standoffs only). */
@@ -289,11 +295,57 @@ interface Cand {
   od: number; mass: number; discs: number; util: number;
   Zp: number; D: number; K1: number; e: number;
   pinIdx: number; inIdx: number; Zw: number; L: number; brgIdx: number; Rw: number;
+  /**
+   * Ring geometry key "Zp|D|K1|outer pin|L|discs": everything the ring-level checks (ring contact, cusp, outer pin
+   * bending, tooth root, tool fillet) depend on. Every variant (inner pin, Zw, bearing) of one key shares those checks.
+   */
+  gk: string;
 }
 
 const newCand = (): Cand => ({
-  od: 0, mass: 0, discs: 0, util: 0, Zp: 0, D: 0, K1: 0, e: 0, pinIdx: 0, inIdx: 0, Zw: 0, L: 0, brgIdx: 0, Rw: 0,
+  od: 0, mass: 0, discs: 0, util: 0, Zp: 0, D: 0, K1: 0, e: 0, pinIdx: 0, inIdx: 0, Zw: 0, L: 0, brgIdx: 0, Rw: 0, gk: '',
 });
+
+/** Checks whose value is the same for every variant (inner pin, Zw, bearing) of one ring geometry key. */
+const RING_LEVEL_CHECKS: ReadonlySet<string> = new Set(['ringContactStrength', 'ringContactLife', 'cusp', 'boltBending', 'toothRoot', 'toolFillet']);
+/** Checks that depend on the ring geometry, the inner pin and Zw only (not the bearing). */
+const INNER_LEVEL_CHECKS: ReadonlySet<string> = new Set(['innerContactStrength', 'innerContactLife', 'ligamentHoles', 'standoffBending']);
+
+/**
+ * Coarse candidates that failed the full-resolution check, keyed by what the failing check depends on, so a re-run of
+ * the coarse search skips exactly the designs that are known to fail (see targetPhase).
+ */
+interface Exclusions {
+  /** ring geometry key: a ring-level check failed, so every variant of it fails */
+  geom: Set<string>;
+  /** geometry + inner pin + Zw: inner contact, ligament between holes or inner pin bending failed */
+  gz: Set<string>;
+  /** geometry + inner pin + bearing: ligament to bore failed */
+  gb: Set<string>;
+  /** the exact candidate: a bearing check failed */
+  cand: Set<string>;
+}
+
+const newExclusions = (): Exclusions => ({ geom: new Set(), gz: new Set(), gb: new Set(), cand: new Set() });
+
+/**
+ * Record why a coarse candidate failed at full resolution. Returns true when the failure is ring-level (or the design is
+ * invalid): every variant of its ring geometry fails too, so the verification may continue down the ranking.
+ */
+function excludeFailure(x: Exclusions, c: Cand, r: GearboxResult, target: number): boolean {
+  if (!r.valid) { x.geom.add(c.gk); return true; }
+  const failing = r.checks.filter((k) => k.utilization > target + 1e-9);
+  if (failing.some((k) => RING_LEVEL_CHECKS.has(k.id))) { x.geom.add(c.gk); return true; }
+  let any = false;
+  for (const k of failing) {
+    any = true;
+    if (INNER_LEVEL_CHECKS.has(k.id)) x.gz.add(`${c.gk}|${c.inIdx}|${c.Zw}`);
+    else if (k.id === 'ligamentBore') x.gb.add(`${c.gk}|${c.inIdx}|${c.brgIdx}`);
+    else x.cand.add(`${c.gk}|${c.inIdx}|${c.Zw}|${c.brgIdx}`);
+  }
+  if (!any) x.cand.add(`${c.gk}|${c.inIdx}|${c.Zw}|${c.brgIdx}`);
+  return false;
+}
 
 const TOL = 1e-9;
 function cmpNum(a: number, b: number): number {
@@ -329,6 +381,10 @@ class TopK {
 }
 
 const TOPK = 8;
+/** Distinct ring geometries kept for the recommended design (verified in order at full resolution). */
+const TOPK_BEST = 16;
+/** Coarse search + verification rounds before the target search gives up (each round skips the known failures). */
+const MAX_VERIFY_ROUNDS = 5;
 const CLOSEST_K = 24;
 /** Utilization above this is "not a design" (ligament <= 0, undercut): the closest search ignores it. */
 const CLOSEST_CAP = UTIL_CAP - 1;
@@ -601,8 +657,17 @@ interface ResolvedOptions {
   shoulderSystem: 'metric' | 'inch' | 'both';
 }
 
-/** Scales the fraction a searchGen reports into the part of the whole run it occupies. */
-interface ProgressState { v: number; rings?: number; maxRings?: number; aborted?: boolean }
+/**
+ * Progress of a run. `v` is the last fraction reported (never decreases); a coarse search maps its own 0..1 into
+ * [lo, hi], the part of the whole run it occupies. `rings` / `maxRings` / `aborted`: the hint re-runs' work budget.
+ */
+interface ProgressState { v: number; lo: number; hi: number; rings?: number; maxRings?: number; aborted?: boolean }
+
+/** Move the progress to `x` unless it is already past it (so the reported fraction never decreases); below 1. */
+function bump(p: ProgressState, x: number): number {
+  p.v = Math.max(p.v, Math.min(0.999, x));
+  return p.v;
+}
 
 // ---------------------------------------------------------------------------
 // The coarse search (generator so it can report progress and be cancelled).
@@ -612,15 +677,21 @@ interface ProgressState { v: number; rings?: number; maxRings?: number; aborted?
 
 function* searchGen(
   base: GearboxInputs, sp: Space, o: ResolvedOptions, target: number, progressBase: ProgressState,
-  mode: 'target' | 'closest' = 'target',
+  mode: 'target' | 'closest' = 'target', excl?: Exclusions,
 ): Generator<AdvisorProgress, SearchOutcome, void> {
   const closestMode = mode === 'closest';
   const phase: AdvisorProgress['phase'] = closestMode ? 'closest' : 'search';
-  const best = closestMode
-    ? new TopK(cmpMargin, CLOSEST_K, (c) => `${c.Zp}|${c.D}|${c.K1}|${c.pinIdx}|${c.L}|${c.discs}`)
-    : new TopK(cmpBest, TOPK);
-  const one = new TopK(cmpBest, TOPK), two = new TopK(cmpBest, TOPK);
-  const light = new TopK(cmpLight, TOPK), margin = new TopK(cmpMargin, TOPK);
+  // Every list keeps only the best entry per ring geometry: a near-limit geometry with many inner pin / Zw / bearing
+  // variants cannot fill a list, so the full-resolution verification sees distinct geometries (the top entry of each
+  // list is unchanged by this).
+  const gkey = (c: Cand) => c.gk;
+  const best = closestMode ? new TopK(cmpMargin, CLOSEST_K, gkey) : new TopK(cmpBest, TOPK_BEST, gkey);
+  const one = new TopK(cmpBest, TOPK, gkey), two = new TopK(cmpBest, TOPK, gkey);
+  const light = new TopK(cmpLight, TOPK, gkey), margin = new TopK(cmpMargin, TOPK, gkey);
+  const exGeom = excl && excl.geom.size > 0 ? excl.geom : null;
+  const exGz = excl && excl.gz.size > 0 ? excl.gz : null;
+  const exGb = excl && excl.gb.size > 0 ? excl.gb : null;
+  const exCand = excl && excl.cand.size > 0 ? excl.cand : null;
 
   // thr: the utilization every partial result must stay under. Fixed in target mode, shrinking in closest mode.
   let thr = closestMode ? CLOSEST_CAP : target;
@@ -718,11 +789,12 @@ function* searchGen(
     const od = grp.od;
     let wantOne = true, wantTwo = true;
     if (!closestMode) {
-      // What does this group still have to contribute?
+      // What does this group still have to contribute? A disc count with no design yet is searched up to
+      // discAltWindowMm beyond the best; once it has one, only up to that design's housing OD (ties).
       const inWindow = od <= bestOD + o.altWindowMm + TOL;
       const inDiscWindow = od <= bestOD + o.discAltWindowMm + TOL;
-      wantOne = allowOne && (bestOD === Infinity || inWindow || (oneOD === Infinity && inDiscWindow) || od <= oneOD + TOL);
-      wantTwo = allowTwo && (bestOD === Infinity || inWindow || (twoOD === Infinity && inDiscWindow) || od <= twoOD + TOL);
+      wantOne = allowOne && (bestOD === Infinity || inWindow || (oneOD === Infinity ? inDiscWindow : od <= oneOD + TOL));
+      wantTwo = allowTwo && (bestOD === Infinity || inWindow || (twoOD === Infinity ? inDiscWindow : od <= twoOD + TOL));
       if (!wantOne && !wantTwo) {
         if (od > bestOD + o.discAltWindowMm) { planned = gi; break; }
         continue;
@@ -815,6 +887,8 @@ function* searchGen(
             ? toothRootStress(Fpk, L, toothB, toothH, ispec.housingMaterial).vonMises / toothLim
             : (Fpk * span / 4 / Zo) / boltLim;
           if (uBolt > thr) continue;
+          const gk = `${Zp}|${D}|${K1}|${pinIdx}|${L}|${di}`;
+          if (exGeom && exGeom.has(gk)) continue;
           const standoffArm = gap + (di - 1) * (L + gap) + L / 2;
           const hat = support === 'cantilever' ? null : ringHat(Zp, di, L);
           const base1 = Math.max(uRS, uRL, uBolt, cuspUtil);
@@ -840,6 +914,7 @@ function* searchGen(
                 : ((Zw < 64 ? hat[Zw] : standoffRingUnit(Zw, Zp, o.nthCoarse, di, L, gap, 1)[support === 'ringPinned' ? 'pinned' : 'clamped'])
                   / Rw) * Fstr / Zi) / soLim;
               if (uSO > thr) continue;
+              if (exGz && exGz.has(`${gk}|${ii}|${Zw}`)) continue;
               const base2 = Math.max(base1, uLH, uIS, uIL, uSO);
 
               const g = innerForceTable(Zw, Zp, o.nthCoarse);
@@ -863,13 +938,15 @@ function* searchGen(
                 if (uBL > thr) continue;
                 const uF = integral ? filletUtil() : 0;
                 if (uF > thr) continue;
+                if (exGb && exGb.has(`${gk}|${ii}|${bi}`)) continue;
+                if (exCand && exCand.has(`${gk}|${ii}|${Zw}|${bi}`)) continue;
                 evaluated++;
                 cur.util = Math.max(base2, uLB, uBS, uBL, uF);
                 const net = netBase - Math.PI * (brg.OD / 2) * (brg.OD / 2);
                 cur.mass = (Math.max(0, net) * L * rho / 1000) * di;
                 cur.od = candOD; cur.discs = di;
                 cur.Zp = Zp; cur.D = D; cur.K1 = K1; cur.e = e;
-                cur.pinIdx = pinIdx; cur.inIdx = ii; cur.Zw = Zw; cur.L = L; cur.brgIdx = bi; cur.Rw = Rw;
+                cur.pinIdx = pinIdx; cur.inIdx = ii; cur.Zw = Zw; cur.L = L; cur.brgIdx = bi; cur.Rw = Rw; cur.gk = gk;
                 best.add(cur);
                 if (closestMode) {
                   if (best.items.length >= CLOSEST_K) {
@@ -896,10 +973,9 @@ function* searchGen(
     if (now() - lastYield > SLICE_MS) {
       lastYield = now();
       // The target search is about to be followed by the closest search and hints if nothing is found yet,
-      // so it only claims the whole 0..0.9 range once a design exists.
-      const scale = closestMode ? 1 : bestOD < Infinity ? 0.9 : 0.4;
-      const frac = Math.min(0.9, Math.max(progressBase.v, (gi + 1) / Math.max(planned, 1) * scale));
-      progressBase.v = frac;
+      // so it only claims 4/9 of its range (0.4 of the 0..0.9 of a first search) until a design exists.
+      const local = ((gi + 1) / Math.max(planned, 1)) * (closestMode || bestOD < Infinity ? 1 : 4 / 9);
+      const frac = bump(progressBase, progressBase.lo + (progressBase.hi - progressBase.lo) * Math.min(1, local));
       yield {
         phase, fraction: frac, evaluated,
         bestHousingOD: bestOD < Infinity ? bestOD : null, D,
@@ -933,53 +1009,89 @@ function* targetPhase(
   const target = o.target;
   const fullCheck = (c: Cand): GearboxResult =>
     checkGearbox(buildInputs(inputs, sp, c), { npf: o.npfFull, nth: o.nthFull });
-  const passes = (r: GearboxResult, tgt: number) => r.valid && r.maxUtilization <= tgt + 1e-9;
+  const passes = (r: GearboxResult) => r.valid && r.maxUtilization <= target + 1e-9;
 
   let evaluated = 0;
   const warnings: string[] = [];
   let verified: Omit<TargetOutcome, 'evaluated' | 'warnings'> = {};
 
-  // Attempt 0 uses the requested target; if no coarse pick survives full-resolution
-  // verification the search is repeated with a slightly tighter coarse target.
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const coarseTarget = Math.max(0.5, target - 0.01 * attempt);
-    const outcome: SearchOutcome = yield* searchGen(inputs, sp, o, coarseTarget, progress);
+  // The coarse ranking is verified in order at full resolution. A candidate that fails is excluded (by what its failing
+  // check depends on) and the ranking is walked further, re-running the coarse search when the next candidates are not
+  // known yet, so the recommendation is the first design in coarse order that passes at full resolution. The target
+  // itself never moves.
+  const excl = newExclusions();
+  let capped = false;
+  for (let round = 0; round < MAX_VERIFY_ROUNDS; round++) {
+    if (round > 0) { progress.lo = progress.v; progress.hi = progress.v + (0.99 - progress.v) * 0.5; }
+    const outcome: SearchOutcome = yield* searchGen(inputs, sp, o, target, progress, 'target', excl);
     evaluated += outcome.evaluated;
     verified = {};
-    const pickFirst = (list: TopK): Verified | undefined => {
-      for (const c of list.items) {
-        const r = fullCheck(c);
-        if (passes(r, target)) return { c, r };
-      }
-      return undefined;
-    };
-    const lists: [keyof typeof verified, TopK][] = bestOnly
-      ? [['best', outcome.best]]
-      : [['best', outcome.best], ['one', outcome.one], ['two', outcome.two], ['light', outcome.light], ['margin', outcome.margin]];
-    // an empty search is not worth reporting verification progress for
-    const hasAny = outcome.best.items.length > 0;
-    let done = 0;
-    for (const [key, list] of lists) {
-      verified[key] = pickFirst(list);
-      done++;
-      if (hasAny) {
-        progress.v = Math.max(progress.v, 0.9 + (0.1 * done) / lists.length);
-        yield {
-          phase: 'verify', fraction: Math.min(0.999, progress.v), evaluated,
-          bestHousingOD: outcome.best.items[0]?.od ?? null, D: outcome.best.items[0]?.D ?? 0,
-        };
+    const lastRound = round === MAX_VERIFY_ROUNDS - 1 || !!progress.aborted;
+    const list = outcome.best.items;
+    // A ring-level failure rules out every variant of that geometry, so the next entry is still the next candidate in
+    // coarse order. Any other failure leaves unseen variants of the geometry that may rank before the next entry: search
+    // again without the failed ones (on the last round the walk just goes on).
+    let variantFail = false;
+    for (const c of list) {
+      const r = fullCheck(c);
+      if (passes(r)) { verified.best = { c, r }; break; }
+      if (!excludeFailure(excl, c, r, target)) {
+        variantFail = true;
+        if (!lastRound) break;
       }
     }
-    if (verified.best || outcome.best.items.length === 0) break;
-    warnings.push(`Coarse pick failed full-resolution verification; retried with target ${coarseTarget - 0.01}.`);
+    // a full list that failed entirely: geometries beyond it have not been looked at yet
+    const more = !verified.best && (variantFail || list.length >= TOPK_BEST);
+    if (more && lastRound && !progress.aborted) capped = true;
+
+    // an empty search is not worth reporting verification progress for
+    const nLists = bestOnly ? 1 : 5;
+    const vlo = Math.max(progress.v, progress.hi);
+    const verifyStep = (k: number): AdvisorProgress => ({
+      phase: 'verify', fraction: bump(progress, vlo + (0.99 - vlo) * (k / nLists)), evaluated,
+      bestHousingOD: list[0]?.od ?? null, D: list[0]?.D ?? 0,
+    });
+    if (list.length) yield verifyStep(1);
+    if (verified.best && !bestOnly) {
+      const b = verified.best;
+      const pickFirst = (l: TopK): Verified | undefined => {
+        for (const c of l.items) {
+          if (sameCand(c, b.c)) return b;
+          if (isExcluded(excl, c)) continue;
+          const r = fullCheck(c);
+          if (passes(r)) return { c, r };
+        }
+        return undefined;
+      };
+      const alts: ['one' | 'two' | 'light' | 'margin', TopK][] = [
+        ['one', outcome.one], ['two', outcome.two], ['light', outcome.light], ['margin', outcome.margin],
+      ];
+      for (let k = 0; k < alts.length; k++) {
+        verified[alts[k][0]] = pickFirst(alts[k][1]);
+        yield verifyStep(k + 2);
+      }
+    }
+    if (verified.best || !more || lastRound) break;
+  }
+  if (capped) {
+    warnings.push(`The search stopped after ${MAX_VERIFY_ROUNDS} rounds: the best candidates of the quick screen kept failing the full-resolution check.`);
   }
   return { ...verified, evaluated, warnings };
+}
+
+/** A candidate the full-resolution check already rejected (see excludeFailure). */
+function isExcluded(x: Exclusions, c: Cand): boolean {
+  return x.geom.has(c.gk) || x.gz.has(`${c.gk}|${c.inIdx}|${c.Zw}`) || x.gb.has(`${c.gk}|${c.inIdx}|${c.brgIdx}`) ||
+    x.cand.has(`${c.gk}|${c.inIdx}|${c.Zw}|${c.brgIdx}`);
 }
 
 /** Closest design within the locks: the lowest full-resolution max utilization among the best coarse candidates. */
 function* closestPhase(
   inputs: GearboxInputs, sp: Space, o: ResolvedOptions, progress: ProgressState,
 ): Generator<AdvisorProgress, { v: Verified | null; evaluated: number }, void> {
+  // its own part of the bar, after whatever the target search used
+  progress.lo = progress.v;
+  progress.hi = progress.v < 0.9 ? 0.9 : progress.v + (0.999 - progress.v) * 0.5;
   const outcome: SearchOutcome = yield* searchGen(inputs, sp, o, o.target, progress, 'closest');
   let pick: Verified | null = null;
   for (const c of outcome.best.items) {
@@ -1069,18 +1181,14 @@ function* hintsPhase(
     const key = keys[ki];
     const ro = releasedOptions(o, key);
     const sp2 = buildSpace(inputs, ro);
-    const sub: ProgressState = { v: 0, rings: 0, maxRings: ringsLeft };
+    const sub: ProgressState = { v: 0, lo: 0, hi: 0.9, rings: 0, maxRings: ringsLeft };
     const gen = targetPhase(inputs, sp2, ro, sub, true);
     let out: TargetOutcome;
     for (;;) {
       const step = gen.next();
       if (step.done) { out = step.value; break; }
       const p = step.value;
-      yield {
-        ...p, phase: 'hints',
-        fraction: Math.min(0.999, Math.max(progress.v, lo + span * ((ki + Math.min(1, p.fraction)) / keys.length))),
-      };
-      progress.v = Math.max(progress.v, lo + span * ((ki + Math.min(1, p.fraction)) / keys.length));
+      yield { ...p, phase: 'hints', fraction: bump(progress, lo + span * ((ki + Math.min(1, p.fraction)) / keys.length)) };
     }
     evaluated += out.evaluated;
     ringsLeft = Math.max(0, ringsLeft - (sub.rings ?? 0));
@@ -1097,7 +1205,7 @@ function* hintsPhase(
         design: d,
       });
     }
-    progress.v = Math.max(progress.v, lo + span * ((ki + 1) / keys.length));
+    bump(progress, lo + span * ((ki + 1) / keys.length));
   }
   hints.sort((a, b) => a.design.housingOD - b.design.housingOD || keys.indexOf(a.key) - keys.indexOf(b.key));
   return { hints, evaluated, skipped };
@@ -1127,12 +1235,28 @@ function resolveOptions(opts: AdvisorOptions): ResolvedOptions {
     nthCoarse: opts.nthCoarse ?? 120,
     npfFull: opts.npfFull ?? DEFAULT_NPF,
     nthFull: opts.nthFull ?? DEFAULT_NTH,
-    minPinClearance: opts.minPinClearance ?? 1,
+    // outer pins that overlap are never a design, whatever gap is asked for
+    minPinClearance: Math.max(0, finite(opts.minPinClearance) ? opts.minPinClearance : 1),
     locks: { ...(opts.locks ?? {}) },
     closest: opts.closest ?? true,
     hints: opts.hints ?? true,
     shoulderSystem: opts.shoulderSystem === 'inch' || opts.shoulderSystem === 'both' ? opts.shoulderSystem : 'metric',
   };
+}
+
+/** True when the minimum outer pin gap alone rules out every (Zp, D, outer pin) combination of the space. */
+function pinGapBlocksAll(inputs: GearboxInputs, sp: Space, o: ResolvedOptions): boolean {
+  if (inputs.outerPin.construction === 'integral') return false;
+  const Ds: number[] = [];
+  if (sp.Dfixed !== null) Ds.push(sp.Dfixed);
+  else for (let D = Math.ceil(o.Dmin); D <= o.Dmax; D++) Ds.push(D);
+  if (!Ds.length || !sp.outer.length) return false;
+  for (const Zp of sp.Zps) {
+    for (const D of Ds) {
+      for (const p of sp.outer) if (D * Math.sin(Math.PI / Zp) - p.od >= o.minPinClearance) return false;
+    }
+  }
+  return true;
 }
 
 /** The single candidate of a fully locked space. */
@@ -1162,7 +1286,7 @@ function* adviseGen(inputs: GearboxInputs, opts: AdvisorOptions): Generator<Advi
   const o = resolveOptions(opts);
   const sp = buildSpace(inputs, o);
   const warnings: string[] = [...v.warnings];
-  const progress: ProgressState = { v: 0 };
+  const progress: ProgressState = { v: 0, lo: 0, hi: 0.9 };
   let evaluated = 0;
 
   const res: AdvisorResult = {
@@ -1185,6 +1309,9 @@ function* adviseGen(inputs: GearboxInputs, opts: AdvisorOptions): Generator<Advi
     evaluated = 1;
     if (!r.valid) {
       warnings.push(`These locked values do not make a valid gearbox: ${r.errors[0] ?? 'check the inputs'}.`);
+    } else if (inputs.outerPin.construction !== 'integral' && r.derived.pinClearance < o.minPinClearance - TOL) {
+      // the same rule the search applies to every (Zp, D, outer pin) it tries
+      warnings.push(`The locked outer pins are ${trimNum(r.derived.pinClearance, 2)} mm apart edge to edge; the advisor needs at least ${trimNum(o.minPinClearance, 2)} mm.`);
     } else if (r.derived.housingOD > sp.maxOD + TOL) {
       warnings.push(`The locked design has a housing OD of ${trimNum(r.derived.housingOD, 1)} mm, above the ${trimNum(sp.maxOD, 1)} mm limit.`);
     } else if (r.maxUtilization <= target + 1e-9) {
@@ -1249,7 +1376,9 @@ function* adviseGen(inputs: GearboxInputs, opts: AdvisorOptions): Generator<Advi
         `The closest design reaches a maximum utilization of ${res.closest.maxUtilization.toFixed(2)}, governed by ${res.closest.governingLabel}.`,
       );
     } else if (!sp.allLocked) {
-      warnings.push('No geometrically valid design exists within these locks.');
+      warnings.push(pinGapBlocksAll(inputs, sp, o)
+        ? `No geometrically valid design exists within these locks: the outer pins would be less than ${trimNum(o.minPinClearance, 2)} mm apart edge to edge at every pin circle and pin size allowed.`
+        : 'No geometrically valid design exists within these locks.');
     }
     if (motorRatio) {
       const z = o.zpSet as number[];
@@ -1276,7 +1405,8 @@ function* adviseGen(inputs: GearboxInputs, opts: AdvisorOptions): Generator<Advi
 function validateGearboxInputsForAdvisor(inp: GearboxInputs): { errors: string[]; warnings: string[] } {
   try {
     const v = validateGearboxInputs({ ...inp, D: 400, e: 0.5, RwOverride: null });
-    return { errors: v.errors, warnings: [] };
+    // the standoff fit depends on e (and the advisor picks the inner pins): every design is checked in full anyway
+    return { errors: v.errors.filter((m) => !m.startsWith(STANDOFF_FIT_PREFIX)), warnings: [] };
   } catch (err) {
     return { errors: [`Input could not be read: ${err instanceof Error ? err.message : String(err)}`], warnings: [] };
   }

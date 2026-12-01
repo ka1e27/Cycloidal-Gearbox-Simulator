@@ -1,6 +1,9 @@
 // Typed client for the calc Web Worker: promise + onProgress + cancel.
 // Falls back to running on the main thread (still cancellable, yielding between slices) when
-// Workers are unavailable (tests, old browsers, worker failed to start).
+// Workers are unavailable (tests, old browsers, worker failed to start). A worker that fails before it ever sent a
+// message (it posts 'ready' when its module has loaded) never started: no module worker support, a blocked or missing
+// script. Its pending jobs then run on the main thread, and so does everything after. A worker that errors after it
+// started has crashed: its pending jobs resolve with an error and the next job starts a new worker.
 
 import { adviseDesignAsync, cancelledAdvisorResult, invalidAdvisor, type AdvisorOptions, type AdvisorProgress, type AdvisorResult } from './advisor';
 import { cancelledFixReport, suggestFixesAsync, type FixOptions, type FixProgress, type FixReport } from './fixes';
@@ -39,11 +42,15 @@ interface Pending {
   onProgress?: (p: never) => void;
   target: number;
   Dmax: number;
+  /** Run the job on the main thread instead (used when the worker turns out never to have started). */
+  runLocal: () => void;
 }
 
 export class CalcClient {
   private worker: WorkerLike | null = null;
   private workerFailed = false;
+  /** The current worker has sent a message (it started), so an error from it is a crash, not a failed start. */
+  private workerStarted = false;
   private nextId = 1;
   private pending = new Map<number, Pending>();
   private factory: WorkerFactory;
@@ -63,8 +70,10 @@ export class CalcClient {
     try {
       const w = this.factory();
       if (!w) { this.workerFailed = true; return null; }
-      w.onmessage = (ev) => this.onMessage(ev.data);
-      w.onerror = () => this.onWorkerFailure('The calculation worker crashed.');
+      this.workerStarted = false;
+      // events of a worker that has been replaced are ignored
+      w.onmessage = (ev) => { if (this.worker === w) this.onMessage(ev.data); };
+      w.onerror = () => { if (this.worker === w) this.onWorkerFailure('The calculation worker crashed.', true); };
       this.worker = w;
       return w;
     } catch {
@@ -73,12 +82,24 @@ export class CalcClient {
     }
   }
 
-  private onWorkerFailure(message: string) {
+  /**
+   * The worker failed or was stopped. A worker that never sent a message never started (`mayFallBack`): its jobs are
+   * moved to the main thread and no worker is tried again. Otherwise the pending jobs resolve with `message`.
+   */
+  private onWorkerFailure(message: string, mayFallBack: boolean) {
     const w = this.worker;
+    const started = this.workerStarted;
     this.worker = null;
+    this.workerStarted = false;
     try { w?.terminate(); } catch { /* ignore */ }
-    for (const [id, p] of this.pending) this.fail(id, p, message);
+    const jobs = [...this.pending.entries()];
     this.pending.clear();
+    if (mayFallBack && !started) {
+      this.workerFailed = true;
+      for (const [, p] of jobs) p.runLocal();
+      return;
+    }
+    for (const [id, p] of jobs) this.fail(id, p, message);
   }
 
   private fail(_id: number, p: Pending, message: string) {
@@ -96,6 +117,8 @@ export class CalcClient {
   }
 
   private onMessage(m: WorkerResponse) {
+    this.workerStarted = true;
+    if (m.type === 'ready') return;
     const p = this.pending.get(m.id);
     if (!p) return; // cancelled or finished
     if (m.type === 'progress') {
@@ -119,21 +142,21 @@ export class CalcClient {
     Dmax: number,
   ): CalcJob<R> {
     const id = this.nextId++;
-    const w = this.ensureWorker();
-    let promise: Promise<R>;
-    let cancel: () => void;
+    let settled = false;
+    let resolveOuter!: (r: R) => void;
+    const promise = new Promise<R>((resolve) => { resolveOuter = resolve; });
+    const settle = (r: R) => { if (!settled) { settled = true; resolveOuter(r); } };
+    // main-thread run (no worker, or the worker never started); `stop` is its cancel flag
+    let local = false;
+    let stop = false;
+    const runLocal = () => {
+      local = true;
+      fallback({ onProgress, shouldCancel: () => stop }).then(settle, () => settle(cancelledValue()));
+    };
 
+    const w = this.ensureWorker();
     if (w) {
-      promise = new Promise<R>((resolve) => {
-        this.pending.set(id, { kind, resolve: resolve as (r: never) => void, onProgress: onProgress as never, target, Dmax });
-      });
-      cancel = () => {
-        const p = this.pending.get(id);
-        if (!p) return;
-        this.pending.delete(id);
-        try { w.postMessage({ type: 'cancel', id }); } catch { /* ignore */ }
-        (p.resolve as (r: R) => void)(cancelledValue());
-      };
+      this.pending.set(id, { kind, resolve: settle as (r: never) => void, onProgress: onProgress as never, target, Dmax, runLocal });
       try {
         w.postMessage(req(id));
       } catch (err) {
@@ -141,26 +164,27 @@ export class CalcClient {
         this.pending.delete(id);
         if (p) this.fail(id, p, `Could not start the calculation: ${err instanceof Error ? err.message : String(err)}`);
       }
-    } else {
-      let flag = false;
-      let settled = false;
-      let resolveOuter!: (r: R) => void;
-      promise = new Promise<R>((resolve) => { resolveOuter = resolve; });
-      fallback({ onProgress, shouldCancel: () => flag }).then(
-        (r) => { settled = true; resolveOuter(r); },
-        () => { settled = true; resolveOuter(cancelledValue()); },
-      );
-      cancel = () => {
-        flag = true;
-        if (!settled) { settled = true; resolveOuter(cancelledValue()); }
-      };
-    }
+    } else runLocal();
+
+    const cancel = () => {
+      if (settled) return;
+      if (local) { stop = true; settle(cancelledValue()); return; }
+      if (!this.pending.delete(id)) return;
+      try { w?.postMessage({ type: 'cancel', id }); } catch { /* ignore */ }
+      settle(cancelledValue());
+    };
     return { id, promise, cancel };
   }
 
-  /** Run the SPEC.md minimum-size solver. */
-  solve(inputs: GearboxInputs, options?: SolverOptions, onProgress?: (p: SolverProgress) => void): CalcJob<SolverResult> {
-    const Dmax = options?.Dmax ?? 120;
+  /**
+   * Run the SPEC.md minimum-size solver. With "use tolerance Kc" on, the tolerance Kc cached on this thread is sent
+   * along (the worker has its own, possibly empty, cache).
+   */
+  solve(inputs: GearboxInputs, optionsIn?: SolverOptions, onProgress?: (p: SolverProgress) => void): CalcJob<SolverResult> {
+    const Dmax = optionsIn?.Dmax ?? 120;
+    const options: SolverOptions | undefined = inputs.useToleranceKc === true && optionsIn?.toleranceKc === undefined
+      ? { ...optionsIn, toleranceKc: getToleranceKc(inputs) }
+      : optionsIn;
     return this.start<SolverResult, SolverProgress>(
       'solve',
       (id) => ({ type: 'solve', id, inputs, options }),
@@ -233,7 +257,7 @@ export class CalcClient {
 
   /** Stop the worker and fail any running jobs. The client can be used again afterwards. */
   terminate() {
-    this.onWorkerFailure('Calculation stopped.');
+    this.onWorkerFailure('Calculation stopped.', false);
     this.workerFailed = false;
   }
 }

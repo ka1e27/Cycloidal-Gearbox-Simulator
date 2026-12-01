@@ -38,8 +38,9 @@ def run(name, Zp, Rw, L, gap, discs, Zw=6):
         worst = 0.0
         for i in range(240):
             th = 2*np.pi*i/240
-            P, r, F = pin_loads(Zw, Rw, Zc, th)
-            loads = [(gap + k*(L + gap) + L/2, (1.0 if k == 0 else -1.0)*P) for k in range(discs)]
+            _, r, _ = pin_loads(Zw, Rw, Zc, th)
+            # 2nd disc (eccentric at -u): the complementary pins, along -u
+            loads = [(gap + k*(L + gap) + L/2, pin_loads(Zw, Rw, Zc, th, 1.0 if k == 0 else -1.0)[0]) for k in range(discs)]
             m = closed(loads, r, H, tip).max()
             worst = max(worst, m)
             if tip == "clamped" and i % 40 == 0:

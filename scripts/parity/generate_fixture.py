@@ -83,8 +83,10 @@ def cross_check_ring(inp, Rw, Mc):
     per_c, _ = sc.standoff_ring_unit(Zw, inp["Zp"], Rw, L, gap, discs, per_theta=True)
     for i in range(0, 240, 10):
         th = 2 * np.pi * i / 240
-        P, r, _F = LEAD_PIN_LOADS(Zw, Rw, Zc, th)
-        loads = [(gap + k * (L + gap) + L / 2, (1.0 if k == 0 else -1.0) * P) for k in range(discs)]
+        _P, r, _F = LEAD_PIN_LOADS(Zw, Rw, Zc, th)
+        # the second disc (eccentric at -u) loads the complementary pins along -u
+        loads = [(gap + k * (L + gap) + L / 2, LEAD_PIN_LOADS(Zw, Rw, Zc, th, 1.0 if k == 0 else -1.0)[0])
+                 for k in range(discs)]
         best, _ = LEAD_CLOSED(loads, r, H)
         # the lead's routine also samples 401 interior points; the moment is piecewise linear, so same maximum
         m = float(best.max())
@@ -218,7 +220,16 @@ def add_case(tag, inp, group, extra_ref_check=True):
     return case
 
 
-def geom_ok(inp, min_rw=1.0, min_clear=0.2):
+def hardware_ok(inp):
+    """The pin hardware fits the geometry (otherwise the engine rejects the input): the bolt shank inside its bushing
+    (shank < 2 rr) and the standoff inside its hole in the disc (OD < dh = 2 rw + 2 e)."""
+    op, ip = inp["outerPin"], inp["innerPin"]
+    if op["kind"] == "boltBushing" and op["shank"] >= 2 * inp["rr"]:
+        return False
+    return not (ip["kind"] == "standoff" and ip["od"] >= 2 * inp["rw"] + 2 * inp["e"])
+
+
+def geom_ok(inp, min_rw=1.0, min_clear=0.2, hardware=True):
     Rp = inp["D"] / 2
     e = inp["e"]
     if e * inp["Zp"] / Rp >= 0.995:
@@ -227,6 +238,8 @@ def geom_ok(inp, min_rw=1.0, min_clear=0.2):
     Rroot = Rp - e - inp["rr"]
     Rw = Rroot - dh / 2 - inp["tMin"]
     if Rw < min_rw:
+        return False
+    if hardware and not hardware_ok(inp):
         return False
     return 2 * Rp * math.sin(math.pi / inp["Zp"]) - 2 * inp["rr"] >= min_clear
 
@@ -335,8 +348,14 @@ def build_cases():
             inp["e"] = round(c["K1"] * (c["D"] / 2) / c["Zp"], 5)
             inp["discs"] = discs
             inp["Treq"], inp["Tdes"] = (0.8, 1.5) if discs == 1 else (1.5, 2.5)
-            if geom_ok(inp, min_rw=0.3, min_clear=0.0):
-                add_case("corner", inp, "A")
+            if geom_ok(inp, min_rw=0.3, min_clear=0.0, hardware=False):
+                if hardware_ok(inp):
+                    add_case("corner", inp, "A")
+                else:
+                    # the script's M3 shank / 5 mm standoff do not fit these small pins: solid steel pins (group B)
+                    inp["outerPin"] = dict(kind="solid", shank=3.0, **{"yield": 640.0}, mat=dict(STEEL))
+                    inp["innerPin"] = dict(kind="solid", od=5.0, bore=2.46, **{"yield": 300.0}, mat=dict(STEEL))
+                    add_case("corner (solid pins)", inp, "B")
 
     # 5. very small and very large K1
     for K1 in (0.05, 0.1, 0.2, 0.3, 0.95, 0.97, 0.99):
@@ -442,17 +461,22 @@ def build_cases():
         inp["reqLifeH"] = round(rng.uniform(100, 20000), 0)
         b = rng.choice(BEARINGS)
         inp["bearing"] = dict(C=float(b[0]), C0=float(b[1]))
-        inp["discShare"] = round(rng.uniform(0.4, 1.0), 3) if rng.random() < 0.25 else None
+        # a manual share is at least 1 / discs (the discs together carry the whole torque)
+        inp["discShare"] = round(rng.uniform(1.0 / inp["discs"], 1.0), 3) if rng.random() < 0.25 else None
         names = list(MATS)
         inp["discMat"] = dict(MATS[rng.choice(names)])
         if rng.random() < 0.65:
-            inp["outerPin"] = dict(kind="boltBushing", shank=rng.choice(OUTER_SHANKS),
+            # only shanks that fit inside the bushing (random_inputs keeps 2 rr above the default 3 mm shank)
+            shanks = [s for s in OUTER_SHANKS if s < 2 * inp["rr"]]
+            inp["outerPin"] = dict(kind="boltBushing", shank=rng.choice(shanks),
                                    **{"yield": round(rng.uniform(400, 900), 0)},
                                    mat=dict(rng.choice([STEEL, MATS["st1018"], MATS["st4140"]])))
         else:
             inp["outerPin"] = dict(kind="solid", shank=3.0, **{"yield": 640.0}, mat=dict(MATS[rng.choice(names)]))
         if rng.random() < 0.65:
-            od, bore = rng.choice(INNER_STANDOFFS)
+            # only standoffs that fit their hole (random_inputs keeps dh above the default 5 mm standoff)
+            fits = [s for s in INNER_STANDOFFS if s[0] < 2 * inp["rw"] + 2 * inp["e"]]
+            od, bore = rng.choice(fits)
             inp["innerPin"] = dict(kind="standoff", od=od, bore=bore, **{"yield": round(rng.uniform(200, 500), 0)},
                                    mat=dict(rng.choice([STEEL, MATS["st1018"], MATS["st4140"]])))
         else:

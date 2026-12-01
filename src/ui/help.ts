@@ -913,11 +913,18 @@ export const DXF_HELP: Record<string, HelpEntry> = {
     typical: '0.05 mm.',
   },
   pinHoleClearance: {
-    what: 'Extra diameter on the bolt and pin holes in the housing and output plates, and inside the bushings. It is twice the bolt hole play in Tolerances & backlash: change either.',
+    what: 'Extra diameter on the outer bolt and pin holes in the housing plates (and on solid inner pins in the output plate). It is twice the bolt hole play in Tolerances & backlash: change either. The inner standoff screws get a normal ISO 273 clearance hole instead (M3: 3.2 mm), and the bushing bore follows the bushing play.',
     why: 'Bolts need a little room to slide in.',
     up: 'Easier assembly, but pins can shift and add play.',
     down: 'More precise pin positions, but tight to assemble.',
-    typical: '0.2 mm (M3 bolt: 3.2 mm hole).',
+    typical: '0.2 mm (M3 bolt: 3.2 mm hole); 0.01 mm for reamed holes.',
+  },
+  bushingBoreClearance: {
+    what: 'Extra diameter of each outer bushing’s bore over its bolt shank: the bushing ID is the shank plus this. It is twice the bushing play in Tolerances & backlash: change either.',
+    why: 'The bushing has to spin freely on its bolt; this running clearance is the bushing play the backlash analysis uses.',
+    up: 'Freer spinning, but more backlash.',
+    down: 'Less backlash, but the bushing can stick on the bolt.',
+    typical: '0.05 mm (M3 shank: 3.05 mm bore).',
   },
   shaftDia: {
     what: 'Diameter of the input shaft hole through the eccentric cam.',

@@ -103,6 +103,9 @@ export function closestPresetId(Treq: number | null | undefined): JointId {
   return best;
 }
 
+/** Below this Young's modulus (MPa) a saved material with no usable `kind` is taken as a polymer (see normalize). */
+const POLYMER_E_MAX = 30000;
+
 /**
  * Fill any missing or non-numeric field of a partial/imported object from the defaults,
  * so that a hand-edited JSON never crashes the engine. Returns a complete GearboxInputs.
@@ -128,16 +131,25 @@ export function normalizeGearboxInputs(partial: unknown): GearboxInputs {
   const out = merge(d, p);
   // an unknown or missing support model (older sessions have none) is the bolted tie ring
   if (!INNER_PIN_SUPPORTS.includes(out.innerPinSupport as InnerPinSupport)) out.innerPinSupport = DEFAULT_INNER_PIN_SUPPORT;
-  // stock form: older sessions have none, so it follows the saved kind (a missing value must not inherit the default's)
   const rawMat = (x: unknown): Record<string, unknown> | null => (x && typeof x === 'object' ? x as Record<string, unknown> : null);
+  // material kind: only 'metal' or 'polymer' (it switches the polymer warning). A saved material with a missing or
+  // unknown kind (a hand-edited file) gets it from its stiffness: every library plastic, composite and resin is below
+  // 30 GPa, every metal far above. A material that is not in the file at all keeps the default's kind.
+  const fixKind = (m: MaterialProps, raw: Record<string, unknown> | null) => {
+    if (!raw) return;
+    const k = raw.kind;
+    m.kind = k === 'metal' || k === 'polymer' ? k : (m.E < POLYMER_E_MAX ? 'polymer' : 'metal');
+  };
+  // stock form: older sessions have none, so it follows the saved kind (a missing value must not inherit the default's)
   const fixForm = (m: MaterialProps, raw: Record<string, unknown> | null) => {
     const f = raw?.form;
     m.form = f === 'plate' || f === 'printed' ? f : materialForm({ kind: m.kind });
   };
-  fixForm(out.discMaterial, rawMat(p.discMaterial));
-  fixForm(out.outerPin.material, rawMat(rawMat(p.outerPin)?.material));
-  if (out.outerPin.housingMaterial) fixForm(out.outerPin.housingMaterial, rawMat(rawMat(p.outerPin)?.housingMaterial));
-  fixForm(out.innerPin.material, rawMat(rawMat(p.innerPin)?.material));
+  const fixMat = (m: MaterialProps, raw: Record<string, unknown> | null) => { fixKind(m, raw); fixForm(m, raw); };
+  fixMat(out.discMaterial, rawMat(p.discMaterial));
+  fixMat(out.outerPin.material, rawMat(rawMat(p.outerPin)?.material));
+  if (out.outerPin.housingMaterial) fixMat(out.outerPin.housingMaterial, rawMat(rawMat(p.outerPin)?.housingMaterial));
+  fixMat(out.innerPin.material, rawMat(rawMat(p.innerPin)?.material));
   // outer standoff fields (optional: older sessions have none, and defaults fill them in outerStandoffSpecOf)
   const rawOp = rawMat(p.outerPin);
   if (rawOp) {

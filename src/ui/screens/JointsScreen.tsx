@@ -165,8 +165,8 @@ export function JointsSummary() {
                   <td className="num" data-label="Output bearing">
                     {sum.arm.valid
                       ? <>
-                          {row.motion === 'yaw' ? 'axial ' : 'radial '}
-                          {u.f('force', row.motion === 'yaw' ? row.bearingAxial_N : row.bearingRadial_N, { fixed: true })}<Cu>{u.sym('force')}</Cu>
+                          {row.verticalAxis ? 'axial ' : 'radial '}
+                          {u.f('force', row.verticalAxis ? row.bearingAxial_N : row.bearingRadial_N, { fixed: true })}<Cu>{u.sym('force')}</Cu>
                           {' · tilt '}{T(row.bearingTiltMoment_Nm)}<Cu>{nm}</Cu>
                         </>
                       : DASH}

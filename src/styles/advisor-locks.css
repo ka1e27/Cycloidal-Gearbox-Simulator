@@ -63,6 +63,16 @@
   .lv-num, .lv-mini { max-width: none; }
   .lock-btn { width: 108px; }
 }
+/* the same two-row layout in a narrow inspector column on a wide screen (the column is the container) */
+@container (max-width: 560px) {
+  .lv-row { grid-template-columns: minmax(0, 1fr) auto; row-gap: 6px; }
+  .lv-name { grid-column: 1; grid-row: 1; }
+  .lv-toggle { grid-column: 2; grid-row: 1; }
+  .lv-value { grid-column: 1 / -1; grid-row: 2; }
+  .lv-num, .lv-mini { max-width: none; }
+  .lock-btn { width: 108px; }
+  .hint-item { grid-template-columns: 1fr; }
+}
 
 /* ---- result card: locked / optimized tags ---- */
 .lk-tag {

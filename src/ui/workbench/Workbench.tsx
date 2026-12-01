@@ -2,6 +2,7 @@
 // a 100dvh grid where each column scrolls on its own. Narrow: a joint strip under the header and bottom tabs
 // View | Details | Summary.
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent as RPointerEvent } from 'react';
+import { ErrorBoundary } from '../components/ErrorBoundary';
 import { useStore } from '../store';
 import { DiscThetaProvider } from './discTheta';
 import { Inspector } from './Inspector';
@@ -97,17 +98,19 @@ export function Workbench() {
         <div className="visually-hidden" aria-live="polite">{announce}</div>
         {wide ? (
           <div className={`wb${wb.railCollapsed ? ' rail-collapsed' : ''}`} style={{ ['--insp-w' as string]: `${wb.inspW}px` }}>
-            <div className="wb-rail"><Rail /></div>
+            {/* each column has its own boundary: an inspector that cannot be drawn for one selection leaves the rail and
+                the stage working, and picking another item draws the inspector afresh */}
+            <div className="wb-rail"><ErrorBoundary><Rail /></ErrorBoundary></div>
             <main id="main" className="wb-stage" tabIndex={-1}><Stage /></main>
             <ResizeHandle />
-            <aside className="wb-insp" aria-label="Inspector"><Inspector /></aside>
+            <aside className="wb-insp" aria-label="Inspector"><ErrorBoundary key={wb.sel}><Inspector /></ErrorBoundary></aside>
           </div>
         ) : (
           <div className="wbn">
-            <JointStrip />
+            <ErrorBoundary><JointStrip /></ErrorBoundary>
             <main id="main" className="wbn-main" tabIndex={-1}>
               {wb.mobile === 'view' && <div className="wbn-view"><Stage /></div>}
-              {wb.mobile === 'details' && <div className="wbn-details"><Inspector /></div>}
+              {wb.mobile === 'details' && <div className="wbn-details"><ErrorBoundary key={wb.sel}><Inspector /></ErrorBoundary></div>}
               {wb.mobile === 'summary' && <div className="wbn-summary"><SummaryOnly /></div>}
             </main>
             <BottomTabs value={wb.mobile} onChange={(m) => patchWb(m === 'summary' ? { mobile: m, stage: 'summary' } : m === 'view' && wb.stage === 'summary' ? { mobile: m, stage: '3d' } : { mobile: m })} />

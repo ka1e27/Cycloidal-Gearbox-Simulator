@@ -1,12 +1,12 @@
 // Inspector section bodies and their one-line summaries (CLAUDE.md Addition 10). The light sections live in the main
 // chunk; the heavy ones (Disc, Solver, Advisor, DXF) load on demand, with a skeleton while they load.
-import { lazy, type ComponentType, type ReactNode } from 'react';
+import { Component, lazy, type ComponentType, type ReactNode } from 'react';
 import { MOTION_LABEL, analyzeJointMotor, withTolerance, type ArmJoint, type Fix } from '../../calc';
 import { useApplyFix, useFixes } from '../fixes';
 import { MotorFields } from '../components/MotorFields';
 import { num, util } from '../format';
 import { plainName } from '../plain';
-import { gearboxOf, slotLabel, slotShort, CUSTOM, type Session, type Slot } from '../session';
+import { armToggle, gearboxOf, ownGet, slotLabel, slotShort, CUSTOM, type Session, type Slot } from '../session';
 import { useStore, type AdvisorRun } from '../store';
 import type { U } from '../units';
 import { GearboxInputsPanel } from '../screens/GearboxInputsPanel';
@@ -181,7 +181,38 @@ export interface SummaryInput {
   discDeg: number;
 }
 
+/** A summary that fails to render shows a dash; it never takes the inspector (or the workbench) down with it. */
+class SummaryBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  componentDidCatch(error: unknown) {
+    // eslint-disable-next-line no-console
+    console.error('Section summary failed', error);
+  }
+
+  render() {
+    return this.state.failed ? '—' : this.props.children;
+  }
+}
+
+/** The one-line summary of a closed section. Never throws: a summary that cannot be worked out reads as a dash. */
 export function sectionSummary(id: SectionId, c: SectionCtx, x: SummaryInput): ReactNode {
+  try {
+    const out = summaryOf(id, c, x);
+    // component summaries render later, inside the header button: give them their own boundary
+    return out != null && typeof out === 'object' ? <SummaryBoundary>{out}</SummaryBoundary> : out;
+  } catch (e) {
+    // eslint-disable-next-line no-console
+    console.error('Section summary failed', e);
+    return '—';
+  }
+}
+
+function summaryOf(id: SectionId, c: SectionCtx, x: SummaryInput): ReactNode {
   const { state, arm, u } = x;
   const j = c.joint;
   const T = (v: number) => u.fu('torque', v, { fixed: true });
@@ -207,7 +238,7 @@ export function sectionSummary(id: SectionId, c: SectionCtx, x: SummaryInput): R
     }
     case 'loads': {
       if (!j) return null;
-      if (c.sm) return `T_des ${T(c.sm.eff.Tdes)} · ${c.slot && state.useArmLoads[c.slot] !== false && arm.valid ? 'arm' : 'typed'}`;
+      if (c.sm) return `T_des ${T(c.sm.eff.Tdes)} · ${c.slot && armToggle(state, c.slot) && arm.valid ? 'arm' : 'typed'}`;
       const l = arm.joints[c.index];
       return l && arm.valid ? `T_des ${T(l.Tdes)} · servo` : '—';
     }
@@ -236,7 +267,7 @@ export function sectionSummary(id: SectionId, c: SectionCtx, x: SummaryInput): R
     }
     case 'solver': {
       if (!c.slot || !c.sm) return null;
-      const memo = x.solverMemo[c.slot];
+      const memo = ownGet(x.solverMemo, c.slot);
       if (!memo) return 'not run';
       const r = memo.res;
       const stale = memo.key !== solverKey(c.sm.eff) ? ' (stale)' : '';

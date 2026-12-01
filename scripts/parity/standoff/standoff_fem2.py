@@ -52,8 +52,9 @@ worst = 0
 for (Zw, Rw, H, loads_a) in [(6, 32.9, 7.35, [3.675]), (6, 32.3, 14.2, [3.675, 10.525]),
                               (10, 19.7, 26.9, [6.85, 20.05]), (8, 25.0, 20.0, [5.0]), (4, 15.0, 12.0, [9.0])]:
     for th in np.linspace(0, 2*np.pi, 24, endpoint=False):
-        P, r, F = pin_loads(Zw, Rw, 17, th)
-        P_list = [(a, P if i == 0 else -P) for i, a in enumerate(loads_a)]   # 2nd disc: eccentric opposite
+        _, r, _ = pin_loads(Zw, Rw, 17, th)
+        # 2nd disc: eccentric opposite -> it loads the complementary pins along -u
+        P_list = [(a, pin_loads(Zw, Rw, 17, th, 1.0 if i == 0 else -1.0)[0]) for i, a in enumerate(loads_a)]
         c, _ = closed(P_list, r, H); fe = fem_exact(P_list, r, H)
         worst = max(worst, abs(c.max() - fe.max()) / fe.max())
 print(f"closed form vs exact-constraint FEM, 5 geometries x 24 angles: max relative difference {worst:.2e}")

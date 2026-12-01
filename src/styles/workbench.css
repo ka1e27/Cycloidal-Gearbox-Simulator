@@ -22,7 +22,7 @@ html, body { height: 100%; overflow: hidden; }
 .wb {
   flex: 1; min-height: 0;
   display: grid;
-  grid-template-columns: 236px minmax(0, 1fr) 6px var(--insp-live, var(--insp-w, 420px));
+  grid-template-columns: 252px minmax(0, 1fr) 6px var(--insp-live, var(--insp-w, 420px));
 }
 .wb.rail-collapsed { grid-template-columns: 76px minmax(0, 1fr) 6px var(--insp-live, var(--insp-w, 420px)); }
 .wb-rail { min-height: 0; overflow-y: auto; overflow-x: hidden; background: var(--surface); border-right: 1px solid var(--rule); }
@@ -54,7 +54,18 @@ html, body { height: 100%; overflow: hidden; }
 .rail-pos { font-size: 11.5px; color: var(--ink-2); min-width: 2.3em; letter-spacing: 0.02em; }
 .rail-row.is-sel .rail-pos { color: var(--accent-ink); }
 .rail-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rail-tag { font-family: var(--font-mono); font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-2); border: 1px solid var(--rule); padding: 0 4px; line-height: 16px; font-weight: 500; }
+/* joint rows: name (+ FIX) on top, drive tag + status in words underneath */
+.rail-text { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.rail-line1 { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.rail-line1 .rail-name { flex: 0 1 auto; }
+/* collapsed rail and narrow strip: a short word next to the colour square (OK, !, FAIL, –) */
+.rail-short, .strip-st { flex: none; font-family: var(--font-mono); font-size: 9.5px; font-weight: 700; letter-spacing: 0.04em; line-height: 1; white-space: nowrap; }
+.strip-chip.is-sel .strip-st { color: inherit; }
+.rail-meta { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; white-space: nowrap; font-weight: 400; }
+.rail-st { display: inline-flex; align-items: center; gap: 4px; min-width: 0; font-family: var(--font-mono); font-size: 9.5px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; }
+.rail-st .st-sq { width: 7px; height: 7px; }
+.rail-st-word { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.rail-tag { flex: none; font-family: var(--font-mono); font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-2); border: 1px solid var(--rule); padding: 0 4px; line-height: 14px; font-weight: 500; }
 .rail-tag.is-servo { border-style: dashed; }
 .rail-dot { width: 9px; height: 9px; flex: none; display: inline-block; }
 .dot-ok { background: var(--ok); }
@@ -144,8 +155,13 @@ html, body { height: 100%; overflow: hidden; }
   .disc-and-charts.is-stage { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); align-items: start; }
 }
 .disc-preview { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 14px; align-items: center; }
-.disc-preview-side { display: grid; gap: 8px; justify-items: start; }
+.disc-preview-side { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; justify-items: start; min-width: 0; }
+.disc-preview-side > * { max-width: 100%; }
 .disc-preview .slider { width: 100%; }
+.disc-preview .slider-row { flex-wrap: wrap; gap: 6px 10px; }
+/* a narrow inspector: a smaller disc leaves the controls room */
+.insp-sec-body { container-type: inline-size; }
+@container (max-width: 450px) { .disc-preview { grid-template-columns: 150px minmax(0, 1fr); gap: 12px; } }
 @media (max-width: 460px) { .disc-preview { grid-template-columns: 1fr; justify-items: center; } }
 
 /* summary */
@@ -156,6 +172,14 @@ html, body { height: 100%; overflow: hidden; }
 .rtable tr.is-clickable:hover > * { background: var(--hl); }
 .rtable tr.is-selected > th:first-child { box-shadow: inset 3px 0 0 var(--accent); }
 .rtable tr.is-selected > * { background: color-mix(in srgb, var(--accent) 7%, var(--surface)); }
+/* stacked rows (cards): the accent and the tint go on the card, so the joint name is not covered */
+.rtable.is-cards tr.is-selected { box-shadow: inset 3px 0 0 var(--accent); background: color-mix(in srgb, var(--accent) 7%, var(--surface)); }
+.rtable.is-cards tr.is-selected > *, .rtable.is-cards tr.is-clickable:hover > *,
+.rtable.is-cards tr.is-selected > th:first-child { background: transparent; box-shadow: none; }
+.rtable.is-cards tr.is-clickable:hover { background: var(--hl); }
+.rtable.is-cards tr.is-selected:hover { background: color-mix(in srgb, var(--accent) 10%, var(--surface)); }
+/* the all-joints summary as cards: two or more per row when the stage is wide enough */
+.joints-table.is-cards tbody { grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr)); align-items: start; }
 
 /* ---------------------------------------------------------------- inspector */
 .insp-inner, .insp-frame { min-height: 100%; }
@@ -219,6 +243,8 @@ html, body { height: 100%; overflow: hidden; }
 .checks-body { display: grid; gap: 14px; }
 .checks-body.is-pending { opacity: 0.85; }
 .advisor-panel { display: grid; gap: 14px; }
+.adv-out { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); min-width: 0; }
+.adv-out:empty { display: none; }
 .adv-settings { display: grid; gap: 4px; }
 .arm-settings { display: grid; gap: 4px; }
 .arm-settings > .notice { margin-bottom: 6px; }
@@ -275,25 +301,28 @@ html, body { height: 100%; overflow: hidden; }
   .insp-sec-sum { max-width: 55%; }
 }
 
-/* checks table in the inspector column: stays a table */
-.checks-table.is-compact:not(.is-cards) { font-size: 12.5px; }
-.checks-table.is-compact:not(.is-cards) th, .checks-table.is-compact:not(.is-cards) td { padding: 6px 5px; }
-.checks-table.is-compact:not(.is-cards) .num { font-size: 12px; }
-.checks-table.is-compact:not(.is-cards) .utilbar { display: none; }
-.checks-table.is-compact:not(.is-cards) .check-basis { font-size: 11px; }
-.checks-table.is-compact:not(.is-cards) .st { font-size: 10.5px; gap: 5px; letter-spacing: 0.04em; }
-.checks-table.is-compact:not(.is-cards) .gov-tag { display: block; width: max-content; margin: 2px 0 0; }
+/* checks: one block per check (name and status, value vs limit with the bar, basis, fix line) */
+.check-list { list-style: none; margin: 0; padding: 0; display: grid; border-top: 1px solid var(--rule); }
+.check-item { display: grid; gap: 5px; padding: 9px 8px 9px 10px; border-bottom: 1px solid var(--rule); border-left: 3px solid transparent; min-width: 0; }
+.check-item.check-marginal { border-left-color: var(--warn); }
+.check-item.check-fail { border-left-color: var(--bad); }
+.check-item.is-gov { background: var(--hl); }
+.ci-head { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; }
+.ci-name { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; font-size: 13.5px; min-width: 0; }
+.ci-head .gov-tag { margin-left: 0; }
+.ci-head .st { margin-left: auto; font-size: 11px; }
+.ci-vals { display: grid; grid-template-columns: auto auto minmax(40px, 1fr) 3.6ch; align-items: center; gap: 4px 10px; font-family: var(--font-mono); font-size: 12.5px; }
+.ci-value { font-weight: 600; white-space: nowrap; }
+.ci-limit { color: var(--ink-2); white-space: nowrap; }
+.ci-basis { font-size: 12px; line-height: 1.4; color: var(--ink-2); }
+.ci-fix { min-width: 0; }
+.checks-body .card-sub { margin-bottom: 8px; }
 .insp-ctl-row { gap: 4px; }
 .insp-ctl-row .seg-sm .seg-btn { padding: 0 7px; }
 .insp-ctl-row .seg-icon { gap: 4px; }
 /* one column that never grows past the inspector: wide tables scroll inside their own wrapper */
 .insp-sec-body, .checks-body, .advisor-panel, .adv-settings, .arm-settings, .joint-fields, .gb-loads, .summary-view, .disc-and-charts:not(.is-stage), .dac-charts { grid-template-columns: minmax(0, 1fr); }
 .insp-sec-body .table-wrap { max-width: 100%; }
-.checks-table.is-compact:not(.is-cards) .util-col { min-width: 0; width: 1%; }
-.checks-table.is-compact:not(.is-cards) .util-cell { display: block; }
-.checks-table.is-compact:not(.is-cards) thead th { letter-spacing: 0.04em; }
-.checks-table.is-compact:not(.is-cards) th, .checks-table.is-compact:not(.is-cards) td { padding-left: 4px; padding-right: 4px; }
-.checks-table.is-compact:not(.is-cards) thead th { font-size: 9.5px; }
 
 /* first-visit hint wording follows the layout */
 .hint-narrow { display: none; }
@@ -325,8 +354,6 @@ html, body { height: 100%; overflow: hidden; }
 .fix-line-cost { flex-basis: 100%; font-size: 12px; line-height: 1.45; color: var(--ink-2); }
 .fix-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 2px 0 4px; font-size: 12px; }
 .fix-line-h { font-family: var(--font-mono); font-size: 10px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-2); }
-.checks-table .fix-row td { padding-top: 0; }
-.checks-table tr:has(+ .fix-row) th, .checks-table tr:has(+ .fix-row) td { border-bottom: 0; }
 .fix-badge {
   display: inline-block; flex: none; margin-left: 6px; padding: 0 5px; font-family: var(--font-mono); font-size: 10px; font-weight: 600;
   letter-spacing: 0.04em; line-height: 16px; white-space: nowrap; color: var(--ink); border: 1px dashed var(--ink-2); border-radius: var(--radius);

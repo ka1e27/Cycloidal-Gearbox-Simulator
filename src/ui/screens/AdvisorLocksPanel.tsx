@@ -1,5 +1,5 @@
 // "Design variables" table of the Design Advisor (CLAUDE.md Addition 6): each variable is locked to a value or free.
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import {
   BEARINGS,
   INNER_PIN_OPTIONS,
@@ -17,11 +17,11 @@ import {
 import { LOCK_HELP } from '../help';
 import {
   LOCK_VAR_KEYS,
-  defaultLockState,
   lockAllToInputs,
   lockRowError,
   lockRowWarning,
   lockedCount,
+  outerFamilyOf,
   ratioModeOf,
   resolveLockValues,
   unlockAll,
@@ -36,7 +36,7 @@ import type { RatioPlan } from '../motorUi';
 import { parseNumberText } from '../components/NumberField';
 import { Button, Icon, Segmented } from '../components/primitives';
 import { fixed, num, thickness } from '../format';
-import type { Slot } from '../session';
+import { locksOf, type Slot } from '../session';
 import { useStore } from '../store';
 import { inchFraction, inputText, niceStep, type Quantity } from '../units';
 import '../../styles/advisor-locks.css';
@@ -137,18 +137,36 @@ function Mini({ label, children }: { label: string; children: ReactNode }) {
 // The table
 // ---------------------------------------------------------------------------
 
-/** Locked / Free / From motor for the ratio row. Shown instead of the plain lock button once the joint has a usable motor. */
-function RatioModeToggle({ mode, onMode }: { mode: RatioMode; onMode: (m: RatioMode) => void }) {
-  const opts: { v: RatioMode; label: string; title: string }[] = [
-    { v: 'locked', label: 'Locked', title: 'Keep the Zp value you enter' },
-    { v: 'free', label: 'Free', title: 'The advisor tries Zp 12, 14, …, 26' },
-    { v: 'motor', label: 'From motor', title: 'Search only the Zp the motor can drive' },
-  ];
+const RATIO_MODES: { v: RatioMode; label: string; title: string }[] = [
+  { v: 'locked', label: 'Locked', title: 'Keep the Zp value you enter' },
+  { v: 'free', label: 'Free', title: 'The advisor tries Zp 12, 14, …, 26' },
+  { v: 'motor', label: 'From motor', title: 'Search only the Zp the motor can drive' },
+];
+
+/**
+ * Locked / Free / From motor for the ratio row. Shown instead of the plain lock button once the joint has a usable motor.
+ * A radio group: one tab stop (the chosen mode), arrow keys / Home / End move the choice, like every segmented control.
+ */
+export function RatioModeToggle({ mode, onMode }: { mode: RatioMode; onMode: (m: RatioMode) => void }) {
+  const refs = useRef<(HTMLButtonElement | null)[]>([]);
+  const idx = Math.max(0, RATIO_MODES.findIndex((o) => o.v === mode));
+  const onKey = (e: KeyboardEvent) => {
+    const n = RATIO_MODES.length;
+    let k = -1;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') k = (idx + 1) % n;
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') k = (idx - 1 + n) % n;
+    else if (e.key === 'Home') k = 0;
+    else if (e.key === 'End') k = n - 1;
+    if (k < 0) return;
+    e.preventDefault();
+    onMode(RATIO_MODES[k].v);
+    refs.current[k]?.focus();
+  };
   return (
-    <div className="seg seg-sm rm-seg" role="radiogroup" aria-label="Gear ratio mode">
-      {opts.map((o) => (
-        <button key={o.v} type="button" role="radio" aria-checked={mode === o.v} title={o.title}
-          className={`seg-btn${mode === o.v ? ' is-on' : ''}`} onClick={() => onMode(o.v)}>
+    <div className="seg seg-sm rm-seg" role="radiogroup" aria-label="Gear ratio mode" onKeyDown={onKey}>
+      {RATIO_MODES.map((o, i) => (
+        <button key={o.v} ref={(el) => { refs.current[i] = el; }} type="button" role="radio" aria-checked={mode === o.v} title={o.title}
+          tabIndex={i === idx ? 0 : -1} className={`seg-btn${mode === o.v ? ' is-on' : ''}`} onClick={() => onMode(o.v)}>
           {o.label}
         </button>
       ))}
@@ -173,7 +191,7 @@ export function AdvisorLocksPanel({ slot, eff, chosen, running, canRun, onRun, o
   zpSearched?: number[] | null;
 }) {
   const { state, updateLocks, u } = useStore();
-  const ls = state.advisorLocks[slot] ?? defaultLockState();
+  const ls = locksOf(state, slot);
   const plan: RatioPlan = planIn ?? { mode: ratioModeOf(ls, false), rec: null, usable: false, zps: [], feasible: false, nearest: null, note: '' };
   const r = resolveLockValues(ls, eff);
   const bolt = eff.outerPin.construction === 'boltBushing';
@@ -245,7 +263,8 @@ export function AdvisorLocksPanel({ slot, eff, chosen, running, canRun, onRun, o
     if (v === 'custom') {
       const base = r.outerPin.kind === 'catalog' ? outerList[r.outerPin.index] ?? null : null;
       patchValues({ outerPin: { kind: 'custom', od: base ? base.od : (r.outerPin as { od: number }).od, shank: base ? base.shank : (r.outerPin as { shank: number }).shank } });
-    } else patchValues({ outerPin: { kind: 'catalog', index: Number(v) } });
+    // tag the pick with its catalog, so the locked size survives a later change of the pin construction
+    } else patchValues({ outerPin: { kind: 'catalog', index: Number(v), family: outerFamilyOf(eff.outerPin.construction) } });
   };
   const setInner = (v: string) => {
     if (v === 'custom') {

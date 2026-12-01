@@ -23,6 +23,7 @@ import {
 } from '../calc';
 import {
   armToggle,
+  clampAdvisorOptions,
   computeArmResult,
   defaultAdvisorOptions,
   defaultSession,
@@ -32,17 +33,23 @@ import {
   importSession,
   loadSession,
   loadsFromArm,
+  locksOf,
+  ownGet,
   reconcileSession,
+  revertUndo,
   saveSession,
+  slotExists,
+  undoEntryFor,
   clearSavedSession,
   type AdvisorUiOptions,
   type Session,
   type Slot,
   type ThemePref,
+  type UndoEntry,
   CUSTOM,
 } from './session';
 import type { SectionId, StageTab, WorkbenchState } from './workbench/wbState';
-import { defaultLockState, toEngineLocks, type AdvisorLockState } from './advisorLocks';
+import { toEngineLocks, type AdvisorLockState } from './advisorLocks';
 import { ratioPlanFor } from './motorUi';
 import { makeU, type U, type UnitPrefs } from './units';
 
@@ -69,7 +76,8 @@ type Action =
   | { type: 'replace'; session: Session }
   | { type: 'reset' };
 
-function reducer(s: Session, a: Action): Session {
+/** The session reducer (exported for tests). Per-joint actions for a joint that no longer exists are ignored. */
+export function sessionReducer(s: Session, a: Action): Session {
   switch (a.type) {
     case 'wb': {
       const keys = Object.keys(a.patch) as (keyof WorkbenchState)[];
@@ -93,10 +101,12 @@ function reducer(s: Session, a: Action): Session {
     case 'select': return { ...s, selected: a.slot };
     // Editing the arm can add or remove joints: keep the per-joint gearbox / advisor state in step with it.
     case 'arm': return reconcileSession({ ...s, arm: a.fn(s.arm) });
-    case 'gearbox': return { ...s, gearboxes: { ...s.gearboxes, [a.slot]: a.fn(gearboxOf(s, a.slot)) } };
-    case 'useArm': return { ...s, useArmLoads: { ...s.useArmLoads, [a.joint]: a.value } };
+    // a late update (an Undo toast, a background fit, a stale closure) for a removed joint must not leave an orphan entry
+    // behind that a later joint with the same id would inherit
+    case 'gearbox': return slotExists(s, a.slot) ? { ...s, gearboxes: { ...s.gearboxes, [a.slot]: a.fn(gearboxOf(s, a.slot)) } } : s;
+    case 'useArm': return s.arm.joints.some((j) => j.id === a.joint) ? { ...s, useArmLoads: { ...s.useArmLoads, [a.joint]: a.value } } : s;
     case 'advisorOpts': return { ...s, advisor: { ...s.advisor, ...a.patch } };
-    case 'locks': return { ...s, advisorLocks: { ...s.advisorLocks, [a.slot]: a.fn(s.advisorLocks[a.slot] ?? defaultLockState()) } };
+    case 'locks': return slotExists(s, a.slot) ? { ...s, advisorLocks: { ...s.advisorLocks, [a.slot]: a.fn(locksOf(s, a.slot)) } } : s;
     case 'hint': return s.hintsSeen[a.key] ? s : { ...s, hintsSeen: { ...s.hintsSeen, [a.key]: true } };
     case 'replace': return a.session;
     case 'reset': {
@@ -202,6 +212,25 @@ export function useStore(): StoreValue {
   return v;
 }
 
+/** An empty id-keyed map without a prototype (an id such as "constructor" reads nothing, "__proto__" stays a key). */
+function emptyMemo<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
+}
+/** A copy of an id-keyed map with one entry set. */
+function withEntry<T>(m: Record<string, T>, key: string, value: T): Record<string, T> {
+  const n = Object.assign(emptyMemo<T>(), m);
+  n[key] = value;
+  return n;
+}
+/** A copy of an id-keyed map without the keys `drop` says to drop (the same object when nothing goes). */
+function without<T>(m: Record<string, T>, drop: (key: string) => boolean): Record<string, T> {
+  const gone = Object.keys(m).filter(drop);
+  if (!gone.length) return m;
+  const n = Object.assign(emptyMemo<T>(), m);
+  for (const k of gone) delete n[k];
+  return n;
+}
+
 function systemPrefersDark(): boolean {
   try {
     return window.matchMedia('(prefers-color-scheme: dark)').matches;
@@ -211,15 +240,20 @@ function systemPrefersDark(): boolean {
 }
 
 export function StoreProvider({ children }: { children: ReactNode }) {
-  const [state, dispatch] = useReducer(reducer, undefined, loadSession);
+  const [state, dispatch] = useReducer(sessionReducer, undefined, loadSession);
   const [storageOk, setStorageOk] = useState(true);
   const [sysDark, setSysDark] = useState(systemPrefersDark);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [advisorRun, setAdvisorRun] = useState<AdvisorRun>(idleRun);
   const stateRef = useRef(state);
   stateRef.current = state;
+  const advisorRunRef = useRef(advisorRun);
+  advisorRunRef.current = advisorRun;
   const toastId = useRef(1);
   const jobRef = useRef<CalcJob<AdvisorResult> | null>(null);
+  // Bumped by Import and Reset: results of work started before (a solver run still in flight) are dropped on arrival
+  const [epoch, setEpoch] = useState(0);
+  const epochRef = useRef(0);
 
   // Persist (debounced)
   useEffect(() => {
@@ -259,21 +293,37 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === 'error' || action ? 9000 : 4500);
   }, []);
 
-  // one-step undo for applied fixes and the recommended ratio
-  const undoRef = useRef<{ slot: Slot; before: GearboxInputs; n: number } | null>(null);
+  // One-step undo for applied fixes, the recommended ratio and suggested clearances. It reverts only the fields that
+  // change touched (a field edited again since keeps the newer value) and is forgotten on Import and Reset.
+  const undoRef = useRef<(UndoEntry & { n: number }) | null>(null);
   const undoN = useRef(0);
+  const forgetUndo = useCallback(() => {
+    undoRef.current = null;
+    setToasts((t) => t.filter((x) => !x.action));
+  }, []);
   const undoLast = useCallback(() => {
     const u = undoRef.current;
     if (!u) return;
-    undoRef.current = null;
-    dispatch({ type: 'gearbox', slot: u.slot, fn: () => u.before });
-    setToasts((t) => t.filter((x) => !x.action));
-    notify('info', 'Undone: the previous values are back.');
-  }, [notify]);
+    forgetUndo();
+    const s = stateRef.current;
+    if (!slotExists(s, u.slot)) {
+      notify('info', 'Nothing to undo: that joint has been removed.');
+      return;
+    }
+    const r = revertUndo(gearboxOf(s, u.slot), u);
+    if (!r.reverted.length) {
+      notify('info', 'Nothing to undo: those values have been changed again since.');
+      return;
+    }
+    dispatch({ type: 'gearbox', slot: u.slot, fn: (g) => revertUndo(g, u).next });
+    notify('info', r.kept.length ? 'Undone, except the values you changed again since.' : 'Undone: the previous values are back.');
+  }, [notify, forgetUndo]);
   const applyGearboxChange = useCallback((slot: Slot, fn: (g: GearboxInputs) => GearboxInputs, message: string) => {
-    const before = gearboxOf(stateRef.current, slot);
+    const s = stateRef.current;
+    if (!slotExists(s, slot)) return;
+    const before = gearboxOf(s, slot);
     const n = ++undoN.current;
-    undoRef.current = { slot, before, n };
+    undoRef.current = { ...undoEntryFor(slot, before, fn(before)), n };
     dispatch({ type: 'gearbox', slot, fn });
     notify('success', message, {
       label: 'Undo',
@@ -282,8 +332,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [notify, undoLast]);
 
   const [jump, setJump] = useState<{ id: SectionId; n: number } | null>(null);
-  const [solverMemo, setSolverMemo] = useState<Record<Slot, { res: SolverResult; key: string }>>({});
-  const rememberSolver = useCallback((slot: Slot, res: SolverResult, key: string) => setSolverMemo((m) => ({ ...m, [slot]: { res, key } })), []);
+  // keyed by joint id: a null-prototype map, so no id ever reads an Object.prototype member
+  const [solverMemo, setSolverMemo] = useState<Record<Slot, { res: SolverResult; key: string }>>(emptyMemo);
+  const rememberSolver = useCallback((slot: Slot, res: SolverResult, key: string) => {
+    // a run started before the last Import / Reset belongs to the old session
+    if (epoch !== epochRef.current || !slotExists(stateRef.current, slot)) return;
+    setSolverMemo((m) => withEntry(m, slot, { res, key }));
+  }, [epoch]);
+  const newEpoch = useCallback(() => {
+    epochRef.current += 1;
+    setEpoch(epochRef.current);
+  }, []);
   const select = useCallback((slot: Slot) => dispatch({ type: 'wbSelect', sel: slot }), []);
   const selectItem = useCallback((sel: string) => dispatch({ type: 'wbSelect', sel }), []);
   const setStage = useCallback((stage: StageTab) => dispatch({ type: 'wb', patch: { stage } }), []);
@@ -309,11 +368,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const runAdvisor = useCallback((slot: Slot, change?: (l: AdvisorLockState) => AdvisorLockState) => {
-    jobRef.current?.cancel();
     const s = stateRef.current;
+    if (!slotExists(s, slot)) return;
+    jobRef.current?.cancel();
     const inputs = effectiveInputs(s, slot, computeArmResult(s.arm));
     const o = s.advisor;
-    const lockState = change ? change(s.advisorLocks[slot] ?? defaultLockState()) : (s.advisorLocks[slot] ?? defaultLockState());
+    // out-of-range search limits show an inline error; the run uses what a reload would give back
+    const oc = clampAdvisorOptions(o);
+    const lockState = change ? change(locksOf(s, slot)) : locksOf(s, slot);
     if (change) dispatch({ type: 'locks', slot, fn: () => lockState });
     // ratio mode "from motor": only the motor-feasible Zp are searched (Addition 8)
     const plan = ratioPlanFor(s.arm.joints.find((j) => j.id === slot), inputs, lockState);
@@ -321,10 +383,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const { locks, ratioVary, zpSet } = engine;
     const shoulderSystem = shoulderSystemFor(s.units);
     const key = advisorKey(inputs, o, inputs.outerPin.construction === 'shoulderBolt' || inputs.outerPin.construction === 'standoff' ? { ...engine, shoulderSystem } : engine);
-    setAdvisorRun((r) => ({ ...r, status: 'running', slot, progress: null, usedTarget: o.target }));
+    setAdvisorRun((r) => ({ ...r, status: 'running', slot, progress: null, usedTarget: oc.target }));
     const job = getCalcClient().advise(
       inputs,
-      { target: o.target, ratioVary, zpSet, locks, Dmin: o.Dmin, Dmax: o.Dmax, minPinClearance: o.minPinClearance, altWindowMm: o.altWindowMm, shoulderSystem },
+      { target: oc.target, ratioVary, zpSet, locks, Dmin: oc.Dmin, Dmax: oc.Dmax, minPinClearance: oc.minPinClearance, altWindowMm: oc.altWindowMm, shoulderSystem },
       (p) => setAdvisorRun((r) => (jobRef.current === job ? { ...r, progress: p } : r)),
     );
     jobRef.current = job;
@@ -335,11 +397,27 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setAdvisorRun((r) => ({ ...r, status: r.result ? 'done' : 'idle', progress: null }));
         return;
       }
-      setAdvisorRun({ status: 'done', slot, progress: null, result: res, key, usedTarget: o.target });
+      setAdvisorRun({ status: 'done', slot, progress: null, result: res, key, usedTarget: oc.target });
     });
   }, []);
 
   useEffect(() => () => { jobRef.current?.cancel(); }, []);
+
+  // A removed joint takes its advisor run (cancelled if it is still running) and its solver result with it, so a joint
+  // added later under the same id starts clean.
+  const jointIds = state.arm.joints.map((j) => j.id).join('\u0000');
+  useEffect(() => {
+    const ids = new Set(stateRef.current.arm.joints.map((j) => j.id));
+    const gone = (slot: Slot | null) => slot != null && slot !== CUSTOM && !ids.has(slot);
+    setSolverMemo((m) => without(m, gone));
+    if (gone(advisorRunRef.current.slot)) {
+      if (advisorRunRef.current.status === 'running') {
+        jobRef.current?.cancel();
+        jobRef.current = null;
+      }
+      setAdvisorRun(idleRun);
+    }
+  }, [jointIds]);
 
   const exportJson = useCallback(() => {
     try {
@@ -364,23 +442,30 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       notify('error', out.error);
       return;
     }
+    // nothing from the old session may land in the new one: a running advisor, a solver run in flight, an Undo
+    jobRef.current?.cancel();
+    jobRef.current = null;
+    forgetUndo();
+    newEpoch();
     dispatch({ type: 'replace', session: out.session });
     setAdvisorRun(idleRun);
-    setSolverMemo({});
+    setSolverMemo(emptyMemo());
     if (out.issues.length) {
       notify('info', `Imported, but some values need attention. ${out.issues.slice(0, 2).join(' ')}`);
     } else notify('success', 'Session imported.');
-  }, [notify]);
+  }, [notify, forgetUndo, newEpoch]);
 
   const resetAll = useCallback(() => {
     jobRef.current?.cancel();
     jobRef.current = null;
+    forgetUndo();
+    newEpoch();
     dispatch({ type: 'reset' });
     setAdvisorRun(idleRun);
-    setSolverMemo({});
+    setSolverMemo(emptyMemo());
     clearSavedSession();
     notify('success', 'Everything is back to the default values.');
-  }, [notify]);
+  }, [notify, forgetUndo, newEpoch]);
 
   const value = useMemo<StoreValue>(() => ({
     state, dispatch, u, arm, effective, fromArm, select, selectItem, setStage, patchWb, setSectionOpen, openSection, jump, solverMemo, rememberSolver,
@@ -399,7 +484,7 @@ export { defaultAdvisorOptions };
 /** Stored inputs of a slot with the arm torques applied when its toggle is on. Stable identity between renders. */
 export function useEffectiveInputs(slot: Slot): GearboxInputs {
   const { state, arm } = useStore();
-  const g = state.gearboxes[slot];
+  const g = ownGet(state.gearboxes, slot);
   const flag = armToggle(state, slot);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   return useMemo(() => effectiveInputs(state, slot, arm), [g, flag, arm, slot]);

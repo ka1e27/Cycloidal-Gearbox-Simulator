@@ -20,6 +20,8 @@ const TWO_PI = 2 * Math.PI;
 
 /** Defaults of the integral ring fields (older sessions have none of them). */
 export const DEFAULT_ROOT_CLEARANCE = 0.3;
+/** A root clearance below this (mm) gets a warning: the disc's farthest reach nearly touches the housing wall. */
+export const ROOT_CLEARANCE_WARN = 0.1;
 export const DEFAULT_TOOL_RADIUS = 1.5;
 export function defaultHousingMaterial(): MaterialProps { return materialProps('al-6061'); }
 /** Smallest accepted gap between the disc and a tool fillet, mm (the check limit). */

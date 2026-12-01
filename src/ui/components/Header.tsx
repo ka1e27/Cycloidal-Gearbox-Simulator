@@ -62,6 +62,8 @@ function UnitsControl() {
         ref={trigger}
         type="button"
         className="tb-link units-trigger"
+        aria-label={`Units for each quantity${sys === 'custom' ? ' (custom)' : ''}`}
+        title="Choose the unit of each quantity"
         aria-expanded={open}
         aria-controls={open ? popId : undefined}
         aria-haspopup="dialog"
@@ -214,6 +216,7 @@ function MenuButton() {
           <h2 id={`${menuId}-t`} className="dialog-title">Reset to defaults?</h2>
           <p className="dialog-text">
             This restores the default arm, all four joint presets and the Custom slot, and clears your saved session.
+            Display settings stay: units, theme, the layout, the 3D pose and the DXF export options.
             Export a JSON first if you want to keep your current values.
           </p>
           <div className="dialog-actions">

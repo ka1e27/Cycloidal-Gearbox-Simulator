@@ -358,14 +358,17 @@ export function ringUnit(Zp: number, D: number, e: number, rr: number, npf: numb
 // ---------------------------------------------------------------------------
 //
 // Each inner pin is an Euler-Bernoulli beam fixed (recessed and bolted) at the output face, x = 0. At x = H the tips of
-// all pins are bolted to one free-floating rigid tie ring. Disc k loads every pin at a_k = gap + k(L + gap) + L/2 with
-// the reference sine-law force P_j = F_j u (u = (cos th, sin th)); a second disc is 180 deg out of phase, so it loads
-// the same pins with -P_j. The ring only moves as a rigid body in the plane (two translations, one rotation about the
-// axis), so its tip forces carry no net force and no net moment about the axis:
-//   Ft_j = -sum_k c(a_k) sign_k (P_j - Pbar - m z x r_j),  m = sum_j (r_j x P_j)_z / (Zw Rw^2)
-//   clamped tip (bolted ring, tip slope 0):  c = a^2 (3H - 2a) / H^3,  C_j = -sum_k sign_k P_j a_k^2 / (2H) - Ft_j H / 2
+// all pins are bolted to one free-floating rigid tie ring. Disc k loads the pins at its mid-plane a_k = gap + k(L + gap)
+// + L/2 with the reference sine law for its own eccentric direction u_k = sign_k u (u = (cos th, sin th); sign +1 for
+// the first disc, -1 for the second, which is 180 deg out of phase): with q_j = sin(chi_j - th) (= tq_j / Rw of the
+// reference), the pins with sign_k q_j < 0 carry P_kj = 1000 |q_j| / (Rw sum q^2 over those pins) u_k. So the second
+// disc pushes the complementary half of the pins, in the opposite direction, and both discs deliver the same output
+// torque (+1000 N*mm per N*m). The ring only moves as a rigid body in the plane (two translations, one rotation about
+// the axis), so its tip forces carry no net force and no net moment about the axis:
+//   Ft_j = -sum_k c(a_k) (P_kj - Pbar_k - m_k z x r_j),  m_k = sum_j (r_j x P_kj)_z / (Zw Rw^2)
+//   clamped tip (bolted ring, tip slope 0):  c = a^2 (3H - 2a) / H^3,  C_j = -sum_k P_kj a_k^2 / (2H) - Ft_j H / 2
 //   pinned tip (tip slope free):             c = a^2 (3H - a) / (2 H^3), C_j = 0
-//   M_j(x) = Ft_j (H - x) + C_j + sum_{a_k > x} sign_k P_j (a_k - x), piecewise linear, so max |M| is at x in {0, a_k, H}.
+//   M_j(x) = Ft_j (H - x) + C_j + sum_{a_k > x} P_kj (a_k - x), piecewise linear, so max |M| is at x in {0, a_k, H}.
 // Validated against an exact-constraint FEM in scripts/parity/standoff/ (see its README).
 
 export type RingTip = 'clamped' | 'pinned';
@@ -433,7 +436,11 @@ export interface StandoffRingSweep {
   pinnedTheta?: Float64Array;
 }
 
-/** Axial geometry: H (output face to ring) and the load stations a_k with their signs (+1 first disc, -1 second). */
+/**
+ * Axial geometry: H (output face to ring) and the load stations a_k, each with the direction of its disc's eccentric
+ * (sign +1 = u for the first disc, -1 = -u for the second: its sine law loads the pins with sign * q < 0 along
+ * sign * u, see the comment above `ringStandoffMoment`).
+ */
 export function standoffStations(discs: number, L: number, gap: number): { H: number; a: number[]; sign: number[] } {
   const n = discs === 2 ? 2 : 1;
   const a: number[] = [], sign: number[] = [];
@@ -444,8 +451,9 @@ export function standoffStations(discs: number, L: number, gap: number): { H: nu
 /**
  * Sweep the reference input angles th_t = 2 pi t / nth and return the peak tied-standoff bending moment per N*m
  * (one disc share, Kc = 1) for both tip conditions. Pin forces are the reference sine law (the forces behind the
- * inner-pin / bearing sweep). At fixed (Zw, Zp, nth, discs, L, gap) the moment scales exactly as 1/Rw, which the
- * cached `standoffRingUnit` uses.
+ * inner-pin / bearing sweep), one load set per disc: the second disc (eccentric at -u) loads the complementary pins
+ * along -u (see the comment above `ringStandoffMoment`). At fixed (Zw, Zp, nth, discs, L, gap) the moment scales
+ * exactly as 1/Rw, which the cached `standoffRingUnit` uses.
  */
 export function standoffRingSweep(
   Zw: number, Zp: number, nth: number, discs: number, L: number, gap: number, Rw: number, perTheta = false,
@@ -453,63 +461,81 @@ export function standoffRingSweep(
   const Zc = Zp - 1;
   const { H, a, sign } = standoffStations(discs, L, gap);
   const nk = a.length;
-  // At the sections x in {0, H, a_k}: M_j(x) = alpha(x) D_j + beta(x) P_j, with Ft_j = -S D_j and
-  // D_j = P_j - Pbar - m z x r_j (the part of the load the rigid ring cannot take as a rigid-body motion).
+  // At the sections x in {0, H, a_k}: M_j(x) = sum_k alpha_k(x) D_kj + beta_k(x) P_kj, with Ft_j = -sum_k c_k D_kj
+  // and D_kj = P_kj - Pbar_k - m_k z x r_j (the part of disc k's load the rigid ring cannot take as a rigid-body motion).
+  //   clamped: Ft (H - x) + C, C = -sum_k P_k a_k^2 / (2H) - Ft H / 2  ->  alpha = -c_k (H/2 - x), beta = (a_k - x)+ - a_k^2 / (2H)
+  //   pinned:  Ft (H - x)                                           ->  alpha = -c_k (H - x),   beta = (a_k - x)+
   const xs = [0, H, ...a];
   const nx = xs.length;
-  let Sc = 0, Sp = 0, A2 = 0;
+  const alphaC = new Float64Array(nk * nx), alphaP = new Float64Array(nk * nx);
+  const betaC = new Float64Array(nk * nx), betaP = new Float64Array(nk * nx);
   for (let k = 0; k < nk; k++) {
     const ak = a[k];
-    Sc += (sign[k] * ak * ak * (3 * H - 2 * ak)) / (H * H * H);
-    Sp += (sign[k] * ak * ak * (3 * H - ak)) / (2 * H * H * H);
-    A2 += sign[k] * ak * ak;
+    const cc = (ak * ak * (3 * H - 2 * ak)) / (H * H * H);
+    const cp = (ak * ak * (3 * H - ak)) / (2 * H * H * H);
+    for (let i = 0; i < nx; i++) {
+      const x = xs[i];
+      const tail = ak > x ? ak - x : 0;
+      alphaC[k * nx + i] = -cc * (H / 2 - x);
+      betaC[k * nx + i] = tail - (ak * ak) / (2 * H);
+      alphaP[k * nx + i] = -cp * (H - x);
+      betaP[k * nx + i] = tail;
+    }
   }
-  const alphaC = new Float64Array(nx), alphaP = new Float64Array(nx);
-  const betaC = new Float64Array(nx), betaP = new Float64Array(nx);
-  for (let i = 0; i < nx; i++) {
-    const x = xs[i];
-    let tail = 0;
-    for (let k = 0; k < nk; k++) if (a[k] > x) tail += sign[k] * (a[k] - x);
-    // clamped: Ft (H - x) + C with C = -P A2 / (2H) - Ft H / 2  ->  Ft (H/2 - x) - P A2 / (2H)
-    alphaC[i] = -Sc * (H / 2 - x);
-    betaC[i] = tail - A2 / (2 * H);
-    // pinned: Ft (H - x)
-    alphaP[i] = -Sp * (H - x);
-    betaP[i] = tail;
-  }
-  const cs = new Float64Array(Zw), sn = new Float64Array(Zw), F = new Float64Array(Zw);
+  const cs = new Float64Array(Zw), sn = new Float64Array(Zw), q = new Float64Array(Zw);
+  // per station k and pin j: the load P_kj and its non-rigid part D_kj
+  const Px = new Float64Array(nk * Zw), Py = new Float64Array(nk * Zw);
+  const Dx = new Float64Array(nk * Zw), Dy = new Float64Array(nk * Zw);
   const ct = perTheta ? new Float64Array(nth) : undefined;
   const pt = perTheta ? new Float64Array(nth) : undefined;
   let bestC = 0, bestP = 0;
   for (let t = 0; t < nth; t++) {
     const th = (TWO_PI * t) / nth;
     const ux = Math.cos(th), uy = Math.sin(th);
-    let sumSq = 0;
     for (let j = 0; j < Zw; j++) {
       const chi = (TWO_PI * j) / Zw - th / Zc;
       const c = Math.cos(chi), s = Math.sin(chi);
       cs[j] = c; sn[j] = s;
-      const q = -c * uy + s * ux; // tq_j / Rw of the reference; loaded where q < 0
-      if (q < 0) { F[j] = -q; sumSq += q * q; } else F[j] = 0;
+      q[j] = -c * uy + s * ux; // tq_j / Rw of the reference (eccentric along u)
     }
-    let mC = 0, mP = 0;
-    if (sumSq > 0) {
-      const k = 1000 / (Rw * sumSq);
+    let loaded = false;
+    for (let k = 0; k < nk; k++) {
+      // disc k: eccentric along sg u, so its tq is sg q; loaded where sg q < 0, force on the pin along sg u
+      const sg = sign[k];
+      let sumSq = 0;
+      for (let j = 0; j < Zw; j++) if (sg * q[j] < 0) sumSq += q[j] * q[j];
+      const o = k * Zw;
+      if (!(sumSq > 0)) {
+        for (let j = 0; j < Zw; j++) { Px[o + j] = 0; Py[o + j] = 0; Dx[o + j] = 0; Dy[o + j] = 0; }
+        continue;
+      }
+      loaded = true;
+      const kf = 1000 / (Rw * sumSq);
+      const dx = sg * ux, dy = sg * uy;
       let fs = 0, mz = 0;
       for (let j = 0; j < Zw; j++) {
-        F[j] *= k;
-        fs += F[j];
-        mz += Rw * (cs[j] * uy - sn[j] * ux) * F[j]; // (r_j x P_j)_z
+        const F = sg * q[j] < 0 ? kf * Math.abs(q[j]) : 0;
+        fs += F;
+        mz += Rw * (cs[j] * dy - sn[j] * dx) * F; // (r_j x P_kj)_z
+        Px[o + j] = F * dx; Py[o + j] = F * dy;
       }
-      const pbx = (fs / Zw) * ux, pby = (fs / Zw) * uy;
+      const pbx = (fs / Zw) * dx, pby = (fs / Zw) * dy;
       mz /= Zw * Rw * Rw;
       for (let j = 0; j < Zw; j++) {
-        const Px = F[j] * ux, Py = F[j] * uy;
-        const Dx = Px - pbx + mz * Rw * sn[j];
-        const Dy = Py - pby - mz * Rw * cs[j];
+        Dx[o + j] = Px[o + j] - pbx + mz * Rw * sn[j];
+        Dy[o + j] = Py[o + j] - pby - mz * Rw * cs[j];
+      }
+    }
+    let mC = 0, mP = 0;
+    if (loaded) {
+      for (let j = 0; j < Zw; j++) {
         for (let i = 0; i < nx; i++) {
-          const Mcx = alphaC[i] * Dx + betaC[i] * Px, Mcy = alphaC[i] * Dy + betaC[i] * Py;
-          const Mpx = alphaP[i] * Dx + betaP[i] * Px, Mpy = alphaP[i] * Dy + betaP[i] * Py;
+          let Mcx = 0, Mcy = 0, Mpx = 0, Mpy = 0;
+          for (let k = 0; k < nk; k++) {
+            const o = k * Zw + j, ix = k * nx + i;
+            Mcx += alphaC[ix] * Dx[o] + betaC[ix] * Px[o]; Mcy += alphaC[ix] * Dy[o] + betaC[ix] * Py[o];
+            Mpx += alphaP[ix] * Dx[o] + betaP[ix] * Px[o]; Mpy += alphaP[ix] * Dy[o] + betaP[ix] * Py[o];
+          }
           const vc = Mcx * Mcx + Mcy * Mcy, vp = Mpx * Mpx + Mpy * Mpy;
           if (vc > mC) mC = vc;
           if (vp > mP) mP = vp;

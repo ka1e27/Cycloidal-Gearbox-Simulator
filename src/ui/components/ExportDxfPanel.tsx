@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { toleranceOf, type GearboxInputs, type GearboxModel, type ToleranceSpec } from '../../calc';
+import { toleranceOf, validateToleranceSpec, type GearboxInputs, type GearboxModel, type ToleranceSpec } from '../../calc';
 import { downloadTextFile } from '../../export/download';
 import {
   DEFAULT_EXPORT_OPTIONS,
@@ -42,8 +42,9 @@ function saveOptions(o: ExportOptions): void {
 
 const PART_BLURB: Record<string, string> = {
   disc: 'Profile, centre bore and inner pin holes',
+  discB: 'The second disc: same profile, holes turned half a lobe (180/Zc)',
   housing: 'Outline and outer pin holes',
-  outputPlate: 'Outline and inner pin holes',
+  outputPlate: 'Outline and inner standoff screw holes (or pin holes)',
   cam: 'Shaft hole and offset bearing circle',
   pins: 'Bushing, bolt and standoff sections',
 };
@@ -107,6 +108,8 @@ export function ExportDxfPanel({
   const own = (o: ExportOptions) => ({ ...o, units: 0, profileClearance: 0, pinHoleClearance: 0 });
   const modified = JSON.stringify(own(opts)) !== JSON.stringify(own({ ...DEFAULT_EXPORT_OPTIONS }));
   const tol = toleranceOf(inputs);
+  // the clearances that come from Tolerances & backlash: their messages show here too (buildParts refuses them)
+  const tolErr = validateToleranceSpec(tol);
   const linked = 'Same value as in Tolerances & backlash';
   const info = res.info;
   const disabled = !res.ok || hasFieldErrors;
@@ -115,6 +118,10 @@ export function ExportDxfPanel({
   const shoulder = inputs.outerPin.construction === 'shoulderBolt';
   const standoffRing = inputs.outerPin.construction === 'standoff';
   const pockets = standoffRing && inputs.outerPin.pocketLocated !== false;
+  const bushing = inputs.outerPin.construction === 'boltBushing';
+  // disc B exists only when the second of two discs cannot be a copy of the first
+  const partIds = (['disc', 'discB', 'housing', 'outputPlate', 'cam', 'pins'] as const).filter((id) => id !== 'discB' || !!byId('discB'));
+  const second = info?.secondDisc ?? null;
 
   return (
     <Card
@@ -153,7 +160,7 @@ export function ExportDxfPanel({
       )}
 
       <ul className="dxf-parts" aria-label="Parts to export">
-        {(['disc', 'housing', 'outputPlate', 'cam', 'pins'] as const).map((id) => {
+        {partIds.map((id) => {
           const p = byId(id);
           return (
             <li key={id} className="dxf-part">
@@ -196,6 +203,9 @@ export function ExportDxfPanel({
       {res.ok && info && (
         <p className="dxf-facts">
           Disc outline: {info.pointCount} points ({info.pointsPerLobe} per lobe), chord error {u.fu('length', info.chordError, { dp: 3 })}, offset {u.fu('length', info.profileOffset, { dp: u.prefs.length === 'in' ? 2 : 3 })} from the pin-centre path.
+          {second && (second.copy
+            ? ` Two discs: the second is a copy of the first, turned ${parseFloat((second.turnDeg ?? 0).toFixed(3))}° (${second.turnPitches} hole pitch${second.turnPitches === 1 ? '' : 'es'}) on assembly.`
+            : ` Two discs: the second cannot be a copy of the first with ${inputs.Zw} inner pins and ${inputs.Zp - 1} lobes, so disc B has its holes turned ${parseFloat(second.holeOffsetDeg.toFixed(3))}° (half a lobe).`)}
         </p>
       )}
 
@@ -217,7 +227,7 @@ export function ExportDxfPanel({
           step={0.005}
           help={DXF_HELP.profileClearance}
           disabled={!onTolerance}
-          error={tol.profileClearance < 0 ? 'Enter a clearance of 0 or more' : undefined}
+          error={tolErr.profileClearance}
           note={`Positive shrinks the disc (offset = rr + c). ${linked}`}
         />
         <NumberField
@@ -228,6 +238,7 @@ export function ExportDxfPanel({
           step={0.005}
           help={DXF_HELP.innerHoleClearance}
           disabled={!onTolerance}
+          error={tolErr.innerHoleClearance}
           note={`Diametral, on the ${inputs.Zw} inner pin holes. ${linked}`}
         />
         <FieldRow label="Outline resolution" help={DXF_HELP.resolution} stacked>
@@ -281,8 +292,22 @@ export function ExportDxfPanel({
           step={0.01}
           help={DXF_HELP.pinHoleClearance}
           disabled={!onTolerance}
-          note={`Diametral = 2 × the bolt hole play (${tol.holePlay.toFixed(3)} mm radial). ${linked}`}
+          error={tolErr.holePlay}
+          note={`Outer pin holes in the housing plates (and solid inner pins). Diametral = 2 × the bolt hole play (${tol.holePlay.toFixed(3)} mm radial). ${linked}`}
         />
+        {bushing && (
+          <NumberField
+            label="Bushing bore clearance"
+            quantity="length"
+            value={2 * tol.bushingPlay}
+            onChange={(v) => onTolerance?.({ bushingPlay: (v ?? 0) / 2 })}
+            step={0.01}
+            help={DXF_HELP.bushingBoreClearance}
+            disabled={!onTolerance}
+            error={tolErr.bushingPlay}
+            note={`Bushing ID = bolt shank + this. Diametral = 2 × the bushing play (${tol.bushingPlay.toFixed(3)} mm radial). ${linked}`}
+          />
+        )}
         <NumberField
           label="Cam shaft diameter"
           quantity="length"

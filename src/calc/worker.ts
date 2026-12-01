@@ -14,3 +14,6 @@ const handle = createWorkerHandler({ post: (m) => scope.postMessage(m) });
 scope.onmessage = (ev) => {
   void handle(ev.data);
 };
+// The module loaded: an error before this message means the worker never started, and the client falls back to the
+// main thread instead of retrying a worker that cannot load.
+scope.postMessage({ type: 'ready' });

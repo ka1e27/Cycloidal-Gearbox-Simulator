@@ -3,8 +3,8 @@
 // every pose; no pose ever exceeds the worst case; hand-computed poses; never NaN.
 import { describe, expect, it } from 'vitest';
 import {
-  clampAngle, clampPose, computeArm, computePose, defaultArmInputs, G, isTiltedYaw, lerpAngle, normalizeArmInputs, normalizeJointLimits,
-  posePreset, randomPose, rodrigues, validateJointLimits, wrapDeg,
+  clampAngle, clampPose, computeArm, computePose, defaultArmInputs, G, isTiltedYaw, isVerticalRoll, lerpAngle, normalizeArmInputs, normalizeJointLimits,
+  posePreset, randomPose, rodrigues, validateJointLimits, wrapDeg, zeroPoseFrames,
   type ArmInputs, type ArmJoint, type DriveType, type MotionType,
 } from '../index';
 
@@ -306,5 +306,45 @@ describe('joint limits (display only)', () => {
       const q = randomPose(js, rnd);
       expect(q[1]).toBeGreaterThanOrEqual(0); expect(q[1]).toBeLessThanOrEqual(45); // first pitch 0..120 within -20..45
     }
+  });
+});
+
+describe('a roll with no pitch upstream (it turns the vertical base column)', () => {
+  it('reads exactly 0 at every pose, and its worst-case T_static is 0 too (300 roll-heavy random arms x 300 poses)', () => {
+    const rnd = prng(31337);
+    let seen = 0;
+    for (let k = 0; k < 300; k++) {
+      const n = 1 + Math.floor(rnd() * 8);
+      const spec: Spec[] = [];
+      for (let i = 0; i < n; i++) {
+        const m: MotionType = rnd() < 0.5 ? 'roll' : MOTIONS[Math.floor(rnd() * 3)];
+        spec.push([m, rnd() < 0.25 ? 'servo' : 'cycloidal', Math.round(rnd() * 900), Math.round(rnd() * 300), Math.round(rnd() * 200)]);
+      }
+      const a = chain(spec, Math.round(rnd() * 1500));
+      const res = computeArm(a);
+      const vertical = a.joints.map((_, i) => isVerticalRoll(a.joints, i));
+      vertical.forEach((v, i) => { if (v) { expect(res.joints[i].TstaticModel).toBe(0); expect(res.joints[i].verticalAxis).toBe(true); } });
+      for (let s = 0; s < 300; s++) {
+        const p = computePose(a, randomAngles(n, rnd), res);
+        p.joints.forEach((j, i) => {
+          if (vertical[i]) { expect(j.tau_Nm).toBe(0); seen++; }
+          expect(j.absTau_Nm).toBeLessThanOrEqual(res.joints[i].TstaticModel + 1e-9);
+        });
+      }
+    }
+    expect(seen).toBeGreaterThan(1000);
+  });
+});
+
+describe('a broken joint list never throws', () => {
+  it('null entries read as massless zero-length rolls; presets and random poses skip them', () => {
+    const broken = { joints: [null, { ...defaultArmInputs().joints[1] }, undefined], payload_g: 100, SF: 1.5, TdesFloor: 1 } as unknown as ArmInputs;
+    const p = computePose(broken, [10, 20, 30]);
+    expect(p.armValid).toBe(false);
+    expect(p.joints).toHaveLength(3);
+    expect(p.joints.every((j) => j.util === null && Number.isFinite(j.tau_Nm))).toBe(true);
+    expect(posePreset(broken.joints, 'ready')).toEqual([0, 90, 0]);
+    expect(randomPose(broken.joints, prng(1))).toHaveLength(3);
+    expect(zeroPoseFrames(broken.joints).axis0).toHaveLength(3);
   });
 });

@@ -8,6 +8,8 @@ import {
   discProfile,
   exportFileName,
   normalizeExportOptions,
+  screwClearanceHole,
+  secondDiscOf,
   standoffThread,
   validateExportOptions,
   type PartId,
@@ -186,7 +188,7 @@ describe('output / tie plate', () => {
     expect(holes).toHaveLength(J3.Zw);
     for (const h of holes) {
       expect(Math.hypot(h.cx!, h.cy!)).toBeCloseTo(res.info!.Rw, 6);
-      expect(h.r! * 2).toBeCloseTo(3.2, 6); // M3 screw + 0.2
+      expect(h.r! * 2).toBeCloseTo(3.2, 6); // M3 screw clearance, ISO 273 fine
     }
   });
   it('honours an outline override and the centre hole', () => {
@@ -225,12 +227,17 @@ describe('cam and pins', () => {
     const { dxf } = read(J3, 'pins');
     const cs = circles(dxf.entities);
     const dia = cs.map((c) => +(c.r! * 2).toFixed(4)).sort((a, b) => a - b);
-    expect(dia).toEqual([2.46, 3, 3.2, 5, 5]);
+    // the bushing bore is the shank + 2 x the bushing play (0.025 mm radial), not the plate hole clearance
+    expect(dia).toEqual([2.46, 3, 3.05, 5, 5]);
     expect(cs.every((c) => c.layer === 'PINS')).toBe(true);
     const text = dxf.entities.filter((e) => e.type === 'TEXT');
     expect(text.length).toBeGreaterThan(3);
     expect(text.every((t) => t.layer === 'NOTES')).toBe(true);
-    expect(text.map((t) => t.text).join('|')).toMatch(/Outer bushing.*make 18/);
+    expect(text.map((t) => t.text).join('|')).toMatch(/Outer bushing.*ID 3\.050 \(shank \+ 0\.050 = 2 x bushing play\).*make 18/);
+    // it follows the bushing play input, whatever the plate hole play
+    const r2 = buildParts(withTolerance(J3, { bushingPlay: 0.04, holePlay: 0.005 }), {}, 'J3');
+    const pins = r2.parts.find((p) => p.id === 'pins')!;
+    expect(pins.entities.some((e) => e.type === 'CIRCLE' && Math.abs(2 * e.r - 3.08) < 1e-9)).toBe(true);
   });
 });
 
@@ -271,25 +278,48 @@ describe('all parts sheet', () => {
 });
 
 describe('units, finiteness, extents', () => {
-  it('inch export is mm / 25.4 for every vertex and circle', () => {
+  it('inch export is mm / 25.4 for every vertex and circle of every part', () => {
+    // per part (no sheet layout): the notes are written in the file's unit, so the all-parts layout, which makes room
+    // for them, may move a part, but never its own geometry
     const res = buildParts(J2, {}, 'J2');
-    const mm = readDxf(buildDxf(res, 'all', { units: 'mm' }).text);
-    const inch = readDxf(buildDxf(res, 'all', { units: 'in' }).text);
-    expect(inch.header['$INSUNITS'][0].value).toBe('1');
-    expect(mm.header['$INSUNITS'][0].value).toBe('4');
-    expect(inch.entities).toHaveLength(mm.entities.length);
-    mm.entities.forEach((e, i) => {
-      const f = inch.entities[i];
-      if (e.type === 'CIRCLE') {
-        expect(f.r!).toBeCloseTo(e.r! / 25.4, 6);
-        expect(f.cx!).toBeCloseTo(e.cx! / 25.4, 6);
-      } else if (e.type === 'POLYLINE') {
-        e.vertices!.forEach((v, k) => {
-          expect(f.vertices![k].x).toBeCloseTo(v.x / 25.4, 5);
-          expect(f.vertices![k].y).toBeCloseTo(v.y / 25.4, 5);
-        });
-      }
-    });
+    for (const id of res.parts.map((p) => p.id)) {
+      const mm = readDxf(buildDxf(res, id, { units: 'mm' }).text);
+      const inch = readDxf(buildDxf(res, id, { units: 'in' }).text);
+      expect(inch.header['$INSUNITS'][0].value).toBe('1');
+      expect(mm.header['$INSUNITS'][0].value).toBe('4');
+      const geo = (d: typeof mm) => d.entities.filter((e) => e.type !== 'TEXT');
+      expect(geo(inch)).toHaveLength(geo(mm).length);
+      geo(mm).forEach((e, i) => {
+        const f = geo(inch)[i];
+        if (e.type === 'CIRCLE') {
+          expect(f.r!).toBeCloseTo(e.r! / 25.4, 6);
+          expect(f.cx!).toBeCloseTo(e.cx! / 25.4, 6);
+        } else if (e.type === 'POLYLINE') {
+          e.vertices!.forEach((v, k) => {
+            expect(f.vertices![k].x).toBeCloseTo(v.x / 25.4, 5);
+            expect(f.vertices![k].y).toBeCloseTo(v.y / 25.4, 5);
+          });
+        }
+      });
+    }
+    // the all-parts sheet: the same circles, in inches
+    const radii = (u: 'mm' | 'in') => readDxf(buildDxf(res, 'all', { units: u }).text).entities.filter((e) => e.type === 'CIRCLE').map((e) => e.r!).sort((a, b) => a - b);
+    const a = radii('mm'), b = radii('in');
+    expect(b).toHaveLength(a.length);
+    a.forEach((r, i) => expect(b[i]).toBeCloseTo(r / 25.4, 6));
+  });
+
+  it('inch files carry their notes in inches', () => {
+    const res = buildParts(J3, { units: 'in' }, 'J3');
+    const t = (id: PartId) => readDxf(buildDxf(res, id, { units: 'in' }).text).entities.filter((e) => e.type === 'TEXT').map((e) => e.text!).join('\n');
+    expect(t('housing')).toContain('Outline dia 3.2677 = D 2.7559 + 2*rr 0.09843 + 2*wall 0.1575');
+    expect(t('housing')).toContain('Units: in');
+    expect(t('disc')).toMatch(/thickness 0\.25000 in/);
+    expect(t('disc')).not.toMatch(/ mm\b/);
+    // a part result made for mm is rebuilt for an inch file (same geometry, inch notes)
+    const mmRes = buildParts(J3, {}, 'J3');
+    expect(readDxf(buildDxf(mmRes, 'housing', { units: 'in' }).text).entities.filter((e) => e.type === 'TEXT').map((e) => e.text).join('\n')).toContain('Units: in');
+    expect(readDxf(buildDxf(mmRes, 'housing').text).entities.filter((e) => e.type === 'TEXT').map((e) => e.text).join('\n')).toContain('Outline dia 83.00 = D 70.00');
   });
 
   it('no NaN / Infinity anywhere, and $EXTMIN/$EXTMAX enclose the geometry', () => {
@@ -351,8 +381,10 @@ function fnv1a(s: string): string {
   }
   return h.toString(16).padStart(8, '0');
 }
-const GOLDEN_J2_DISC_HASH = '0e6d0177';
-const GOLDEN_J2_DISC_LENGTH = 148913;
+// 2026-11: + three note lines (how to assemble disc 2: turned 180 deg, 3 hole pitches) and "Units: mm"; the geometry and
+// the earlier notes are unchanged (only $EXTMIN y moved down with the longer note block). Was 0e6d0177 / 148913.
+const GOLDEN_J2_DISC_HASH = 'f157c953';
+const GOLDEN_J2_DISC_LENGTH = 149492;
 
 describe('golden: J2 SPEC case (D 85, e 1.6, rr 2.5, 2 discs)', () => {
   // recorded before the inner holes took the tolerance input: with an inner hole clearance of 0 the file is unchanged
@@ -410,5 +442,145 @@ describe.skipIf(!existsSync(USER_FILE))('comparison with the user DXF cycloid_85
     const [lo, hi] = radiusRange(theirs);
     expect(lo).toBeCloseTo(38.2, 5);
     expect(hi).toBeCloseTo(40.8, 5);
+  });
+});
+
+describe('two discs: a copy of disc 1, or a disc B', () => {
+  type P = { x: number; y: number };
+  const distToPoly = (p: P, pts: P[]) => {
+    let best = Infinity;
+    for (let j = 0; j < pts.length; j++) {
+      const a = pts[j], b = pts[(j + 1) % pts.length];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy)));
+      best = Math.min(best, Math.hypot(p.x - a.x - t * dx, p.y - a.y - t * dy));
+    }
+    return best;
+  };
+  /**
+   * Put a disc drawing where the second disc runs at input angle 0 (centre -e on x), turned by `turnDeg` about its centre:
+   * its outline must touch every ring pin at rr + profile clearance (it meshes) and its holes must sit on the output pins.
+   */
+  function fitsAsSecondDisc(inp: GearboxInputs, part: ReadEntity[], turnDeg: number) {
+    const g = createGearboxModel(inp).result.derived;
+    const t = (turnDeg * Math.PI) / 180, c = Math.cos(t), s = Math.sin(t);
+    const place = (p: P) => ({ x: c * p.x - s * p.y - inp.e, y: s * p.x + c * p.y });
+    const poly = part.find((e) => e.type === 'POLYLINE')!.vertices!.map(place);
+    const tol = withTolerance(inp, {}).tolerance!;
+    let mesh = 0;
+    for (let i = 0; i < inp.Zp; i++) {
+      const a = (2 * Math.PI * i) / inp.Zp;
+      mesh = Math.max(mesh, Math.abs(distToPoly({ x: g.Rp * Math.cos(a), y: g.Rp * Math.sin(a) }, poly) - (inp.rr + tol.profileClearance)));
+    }
+    const holes = part.filter((e) => e.type === 'CIRCLE' && Math.hypot(e.cx!, e.cy!) > 1e-6).map((h) => ({ ...place({ x: h.cx!, y: h.cy! }), r: h.r! }));
+    let holeGap = Infinity, worstPin = 0;
+    for (let k = 0; k < inp.Zw; k++) {
+      const pin = { x: g.Rw * Math.cos((2 * Math.PI * k) / inp.Zw), y: g.Rw * Math.sin((2 * Math.PI * k) / inp.Zw) };
+      // the hole around this pin: the pin (radius rw) is inside it with the clearance left over
+      const gap = Math.max(...holes.map((h) => h.r - Math.hypot(h.x - pin.x, h.y - pin.y) - inp.rw));
+      holeGap = Math.min(holeGap, gap);
+      worstPin = Math.max(worstPin, -gap);
+    }
+    return { mesh, holeGap, worstPin, clearance: tol.innerHoleClearance / 2 };
+  }
+
+  it('says when a copy works and how it is turned; otherwise disc B is turned 180/Zc', () => {
+    expect(secondDiscOf(18, 6)).toEqual({ copy: true, turnDeg: 180, turnPitches: 3, holeOffsetDeg: 0 });
+    expect(secondDiscOf(12, 6)).toMatchObject({ copy: true, turnDeg: 180 });
+    for (const [Zp, Zw] of [[18, 5], [18, 7], [18, 9], [17, 6], [17, 8]]) {
+      const s = secondDiscOf(Zp, Zw);
+      expect(s.copy, `${Zp}/${Zw}`).toBe(false);
+      expect(s.holeOffsetDeg).toBeCloseTo(180 / (Zp - 1), 12);
+    }
+  });
+
+  it('Zp 18 with Zw 6 (the J2 preset): one drawing, make 2, and the copy turned 180 deg meshes and sits on the pins', () => {
+    const { res, dxf } = read(J2, 'disc');
+    expect(res.parts.map((p) => p.id)).not.toContain('discB');
+    expect(res.info!.secondDisc).toMatchObject({ copy: true, turnDeg: 180, turnPitches: 3 });
+    const notes = dxf.entities.filter((e) => e.type === 'TEXT').map((e) => e.text).join('\n');
+    expect(notes).toMatch(/Disc 2: this part on the cam 180 deg from disc 1, turned 180 deg/);
+    const f = fitsAsSecondDisc(J2, dxf.entities, 180);
+    expect(f.mesh).toBeLessThan(res.info!.chordError + 1e-4);
+    expect(f.holeGap).toBeCloseTo(f.clearance, 6);
+  });
+
+  it('Zp 18 with Zw 7: disc A and a different disc B (holes turned 180/Zc), each make 1, on their own layers', () => {
+    const inp: GearboxInputs = { ...J2, Zw: 7 };
+    const res = buildParts(inp, {}, 'J2');
+    expect(res.ok, res.errors.join(';')).toBe(true);
+    expect(res.parts.map((p) => p.id)).toEqual(['disc', 'discB', 'housing', 'outputPlate', 'cam', 'pins']);
+    const A = res.parts.find((p) => p.id === 'disc')!, B = res.parts.find((p) => p.id === 'discB')!;
+    expect([A.title, A.quantity, A.layer]).toEqual(['Cycloidal disc A', 1, 'DISC']);
+    expect([B.title, B.quantity, B.layer]).toEqual(['Cycloidal disc B', 1, 'DISC_B']);
+    const dA = readDxf(buildDxf(res, 'disc').text).entities, dB = readDxf(buildDxf(res, 'discB').text).entities;
+    expect(dB.every((e) => e.layer === 'DISC_B' || e.layer === 'NOTES')).toBe(true);
+    // a copy of disc A cannot be the second disc: at its best lobe turn its holes miss the pins by far more than the clearance
+    let bestCopy = Infinity;
+    for (let j = 0; j < 17; j++) bestCopy = Math.min(bestCopy, fitsAsSecondDisc(inp, dA, ((2 * j - 1) * 180) / 17).worstPin);
+    expect(bestCopy).toBeGreaterThan(0.3);
+    // disc B, turned -180/Zc (its mesh orientation at input pi), meshes and its holes sit on the pins
+    const f = fitsAsSecondDisc(inp, dB, -180 / 17);
+    expect(f.mesh).toBeLessThan(res.info!.chordError + 1e-4);
+    expect(f.holeGap).toBeCloseTo(f.clearance, 6);
+    // the sheet lays both out, the file name says B
+    const all = readDxf(buildDxf(res, 'all').text);
+    expect(new Set(all.entities.map((e) => e.layer))).toContain('DISC_B');
+    expect(exportFileName(res, 'discB')).toBe('cycloid-disc-B_J2_D85_e1.6_Zp18.dxf');
+    expect(readDxf(buildDxf(res, 'cam').text).entities.filter((e) => e.type === 'TEXT').map((e) => e.text).join('\n')).toContain('cam 2 for disc B');
+  });
+});
+
+describe('output / tie plate screw holes and the inner standoff recess', () => {
+  const plateHoles = (inp: GearboxInputs) => {
+    const res = buildParts(inp, {}, 'X');
+    const op = res.parts.find((p) => p.id === 'outputPlate')!;
+    const holes = op.entities.filter((e) => e.type === 'CIRCLE' && Math.abs(Math.hypot(e.cx, e.cy) - res.info!.Rw) < 1e-6);
+    return { res, op, dias: holes.map((h) => (h.type === 'CIRCLE' ? +(2 * h.r).toFixed(4) : 0)) };
+  };
+  it('a normal ISO 273 clearance for the standoff thread, whatever the outer pin hole play', () => {
+    for (const inp of [
+      J3,
+      withTolerance(J3, { holePlay: 0.005 }),
+      { ...J2, rr: 2.5, outerPin: { ...J2.outerPin, construction: 'shoulderBolt' as const } },
+      { ...J2, outerPin: { ...J2.outerPin, construction: 'standoff' as const } },
+    ]) {
+      const { res, dias } = plateHoles(inp);
+      expect(new Set(dias)).toEqual(new Set([3.2]));
+      expect(res.info!.screwHole).toBe(3.2);
+    }
+    const m4 = plateHoles({ ...J3, innerPin: { ...J3.innerPin, od: 6, bore: 3.24 }, rw: 3 });
+    expect(new Set(m4.dias)).toEqual(new Set([4.3]));
+    expect(screwClearanceHole(2.5)).toBe(2.7);
+    expect(screwClearanceHole(7)).toBe(7.5); // not in the table: about 7 % over, rounded up to 0.1
+  });
+  it('notes the recess pockets for the standoffs (not drawn); solid inner pins keep the pin hole clearance', () => {
+    const { op } = plateHoles(J3);
+    const notes = op.entities.filter((e) => e.type === 'TEXT').map((e) => (e.type === 'TEXT' ? e.text : '')).join('\n');
+    expect(notes).toContain('recess the standoffs in pockets of their OD 5.00');
+    expect(notes).toContain('Tie plate: the holes only');
+    const solid = plateHoles({ ...J3, innerPin: { ...J3.innerPin, construction: 'solid' } });
+    expect(new Set(solid.dias)).toEqual(new Set([2 * J3.rw + 0.2]));
+    expect(solid.res.info!.screwHole).toBeNull();
+  });
+});
+
+describe('unusable allowances fail the export instead of drawing something wrong', () => {
+  it('tolerance clearances are validated (negative or absurd)', () => {
+    const neg = buildParts(withTolerance(J3, { profileClearance: -0.3 }), {}, 'J3');
+    expect(neg.ok).toBe(false);
+    expect(neg.errors.join(' ')).toMatch(/Tolerances & backlash: Profile clearance must be >= 0 mm/);
+    const holes = buildParts(withTolerance(J3, { innerHoleClearance: -(2 * J3.rw + 2 * J3.e) - 0.1 }), {}, 'J3');
+    expect(holes.ok).toBe(false);
+    expect(holes.errors.join(' ')).toMatch(/Inner hole clearance must be >= 0 mm/);
+    expect(buildParts(withTolerance(J3, { bushingPlay: -0.01 }), {}, 'J3').errors.join(' ')).toMatch(/Bushing play/);
+    expect(() => buildDxf(neg, 'disc')).toThrow();
+  });
+  it('a requested hole that cannot be drawn fails with its name, never vanishes', () => {
+    const r = buildParts({ ...J3, Db: 0.6 }, { discHoleClearance: -1 }, 'J3');
+    if (createGearboxModel({ ...J3, Db: 0.6 }).result.valid) {
+      expect(r.ok).toBe(false);
+      expect(r.errors[0]).toMatch(/Cycloidal disc: the centre bore would have a diameter of -0\.400 mm/);
+    }
   });
 });

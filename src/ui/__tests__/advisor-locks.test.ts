@@ -2,7 +2,7 @@
 import { createElement, type ComponentType } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it } from 'vitest';
-import { adviseDesign, checkGearbox, presetInputs, PRESETS, JOINT_IDS } from '../../calc';
+import { adviseDesign, checkGearbox, presetInputs, PRESETS, JOINT_IDS, type GearboxInputs } from '../../calc';
 import {
   defaultLockState, lockAllToInputs, lockErrors, lockRowError, normalizeLockState, resolveLockValues, toEngineLocks, unlockAll,
   bearingFromInputs, innerPinFromInputs, outerPinFromInputs,
@@ -67,6 +67,37 @@ describe('lock state model', () => {
     expect(outerPinFromInputs(inp)).toEqual({ kind: 'custom', od: 5.5, shank: inp.outerPin.shankDia });
     expect(innerPinFromInputs(inp).kind).toBe('custom');
     expect(bearingFromInputs(inp)).toEqual({ kind: 'custom', name: 'X', OD: 21.5, C: 1111, C0: 555 });
+  });
+
+  it('a locked outer pin keeps its size when the pin construction changes (an index is read in the current catalog)', () => {
+    const bolt = PRESETS.J3; // 5 mm bushing on an M3 bolt
+    const s = lockAllToInputs(defaultLockState(), bolt);
+    expect(s.values.outerPin).toEqual({ kind: 'catalog', index: 2, family: 'pin' });
+    // SHOULDER_BOLT_OPTIONS[2] is the 6 mm shoulder: the lock stays 5 mm (index 1)
+    const shoulder: GearboxInputs = { ...bolt, outerPin: { ...bolt.outerPin, construction: 'shoulderBolt' } };
+    expect(resolveLockValues(s, shoulder).outerPin).toEqual({ kind: 'catalog', index: 1, family: 'shoulder' });
+    const { locks } = toEngineLocks(s, shoulder);
+    expect(locks.outerPin).toEqual({ kind: 'catalog', index: 1, family: 'shoulder' });
+    const r = adviseDesign(shoulder, { locks, hints: false });
+    expect((r.best ?? r.closest)!.outerPinOD).toBe(5);
+    // round standoffs: the 5 mm (M3) one
+    const standoff: GearboxInputs = { ...bolt, outerPin: { ...bolt.outerPin, construction: 'standoff', standoffId: 'so-m3' } };
+    expect(resolveLockValues(s, standoff).outerPin).toEqual({ kind: 'catalog', index: 1, family: 'standoff' });
+    // a size the other catalog lacks becomes a custom lock of that size
+    const m2: GearboxInputs = { ...bolt, rr: 1.5, outerPin: { ...bolt.outerPin, shankDia: 2 } };
+    const s2 = lockAllToInputs(defaultLockState(), m2);
+    expect(resolveLockValues(s2, { ...m2, outerPin: { ...m2.outerPin, construction: 'shoulderBolt' } }).outerPin)
+      .toEqual({ kind: 'custom', od: 3, shank: 2 });
+    // and back: a 6 mm shoulder lock in bolt + bushing is the 6 mm (M4) pin
+    const s3 = lockAllToInputs(defaultLockState(), { ...shoulder, rr: 3 });
+    expect(resolveLockValues(s3, { ...bolt, rr: 3 }).outerPin).toEqual({ kind: 'catalog', index: 3, family: 'pin' });
+    // a lock without a family (older sessions, picked from the current list) is read in the current catalog, as before
+    const s4 = { ...s, values: { ...s.values, outerPin: { kind: 'catalog' as const, index: 2 } } };
+    expect(resolveLockValues(s4, shoulder).outerPin).toEqual({ kind: 'catalog', index: 2 });
+    // the family survives localStorage / import
+    expect(normalizeLockState(JSON.parse(JSON.stringify(s))).values.outerPin).toEqual({ kind: 'catalog', index: 2, family: 'pin' });
+    expect(normalizeLockState({ values: { outerPin: { kind: 'catalog', index: 2, family: 'nonsense' } } }).values.outerPin)
+      .toEqual({ kind: 'catalog', index: 2 });
   });
 
   it('"Unlock all" frees everything but remembers the values', () => {
@@ -299,5 +330,52 @@ describe('disc thickness shows stock sizes exactly', () => {
     }));
     for (const s of shown) expect(html).toContain(`>${s} mm</option>`);
     expect(html).not.toContain('9.53');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Review fixes: the ratio mode radios, Apply only for a current result, search limits with inline errors
+// ---------------------------------------------------------------------------
+import { RatioModeToggle } from '../screens/AdvisorLocksPanel';
+import { AdvisorPanel } from '../screens/AdvisorScreen';
+
+describe('ratio mode radios are one tab stop', () => {
+  it('only the chosen mode is in the tab order (arrow keys move the choice)', () => {
+    for (const mode of ['locked', 'free', 'motor'] as const) {
+      const html = render(METRIC, () => {}, () => createElement(RatioModeToggle, { mode, onMode: () => {} }));
+      const radios = [...html.matchAll(/<button[^>]*role="radio"[^>]*>/g)].map((m) => m[0]);
+      expect(radios).toHaveLength(3);
+      expect(radios.filter((r) => r.includes('tabindex="0"'))).toHaveLength(1);
+      expect(radios.find((r) => r.includes('aria-checked="true"'))).toContain('tabindex="0"');
+    }
+  });
+});
+
+describe('Apply is only offered for a current result', () => {
+  const d = adviseDesign(PRESETS.J2).best!;
+  it('a blocked design shows a disabled Apply with the reason, on the card and in the alternatives table', () => {
+    const why = 'Run the advisor again first: the inputs or locks changed since this design was found.';
+    const heroHtml = render(METRIC, () => {}, () => createElement(Hero, {
+      d, target: 0.85, elapsed: 1, evaluated: 1, joint: 'J2', onApply: () => {}, applyBlocked: why,
+    }));
+    expect(heroHtml).toMatch(/<button[^>]*disabled=""[^>]*>[^<]*(<[^>]+>[^<]*)*Apply to Gearbox/);
+    expect(text(heroHtml)).toContain(why);
+    const open = render(METRIC, () => {}, () => createElement(Hero, { d, target: 0.85, elapsed: 1, evaluated: 1, joint: 'J2', onApply: () => {} }));
+    expect(open).not.toMatch(/disabled=""[^>]*title="Run the advisor again/);
+    const alt = render(METRIC, () => {}, () => createElement(Alternatives, {
+      res: { oneDisc: d, twoDisc: null, lightest: null, mostMargin: null }, onApply: () => {}, applyBlock: () => why,
+    }));
+    expect(alt).toMatch(/disabled=""[^>]*title="Run the advisor again first/);
+  });
+});
+
+describe('Design Advisor search limits', () => {
+  // the inline message for a typed value outside the range is validateAdvisorOptions (session.test.ts); a stored session
+  // can never hold one, so what the field shows after a reload is what the run uses
+  it('a saved limit outside the range comes back clamped, without an error, and Run stays on', () => {
+    const html = render(METRIC, (s) => { s.advisor = { ...s.advisor, Dmax: 500 }; }, () => createElement(AdvisorPanel, { slot: 'J2' }));
+    expect(text(html)).not.toContain('must be between');
+    expect(html).toContain('value="400"');
+    expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*>Run advisor<\/button>/);
   });
 });

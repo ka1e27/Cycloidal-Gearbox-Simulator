@@ -1,4 +1,3 @@
-import { Fragment } from 'react';
 import { GREEN_LIMIT, POLYMER_WARNING_LINES, type Check, type Fix, type FixReport, type GearboxResult, type InnerPinSupport } from '../../calc';
 import { FixLine } from '../components/FixChips';
 import { InfoTip } from '../components/InfoTip';
@@ -6,7 +5,7 @@ import { HELP } from '../help';
 import { patchMotor } from '../motorUi';
 import { CUSTOM, type Slot } from '../session';
 import { fixResultText } from '../fixes';
-import { Button, Card, DataTable, Notice, ResponsiveTable, STATUS_WORD, StatusChip, UtilBar, verdictKind, type StatusKind } from '../components/primitives';
+import { Button, Card, DataTable, Notice, STATUS_WORD, StatusChip, UtilBar, verdictKind, type StatusKind } from '../components/primitives';
 import { checkLimit, checkValue, fixed, hours, num, util, DASH } from '../format';
 import { PLAIN, verdictHeadline } from '../plain';
 import { useStore } from '../store';
@@ -214,61 +213,50 @@ const CHECK_HELP: Partial<Record<Check['id'], (typeof HELP)[string]>> = {
   toolFillet: HELP.checkToolFillet,
 };
 
-/** `compact`: the narrow inspector column keeps it a table (smaller type, no bar) instead of stacking cards. */
-export function CheckCards({ r, compact, fixes }: { r: GearboxResult; compact?: boolean; fixes?: FixesView }) {
+/**
+ * Every check as one block: name and status on top, then value against limit with the utilization bar, then the basis
+ * (how the limit is derived) and, for a check over the green limit, the fix line. Reads well from a 300 px phone to a
+ * wide inspector, and the governing check is marked in text as well as by its background.
+ */
+export function CheckCards({ r, fixes }: { r: GearboxResult; compact?: boolean; fixes?: FixesView }) {
   const { u } = useStore();
   return (
     <Card title="Checks">
       <p className="card-sub">Utilization is value ÷ limit (or limit ÷ value for minimums). Pass up to 0.85, marginal up to 1.00, fail above. Bars end at 1.2; ticks mark 0.85 and 1.00.</p>
-      <ResponsiveTable threshold={compact ? 330 : 600} className={`checks-table${compact ? ' is-compact' : ''}`}>
-        <thead>
-          <tr>
-            <th scope="col">Check</th>
-            <th scope="col" className="num">Value</th>
-            <th scope="col" className="num">Limit</th>
-            <th scope="col" className="util-col">Utilization</th>
-            <th scope="col">Status</th>
-          </tr>
-        </thead>
-        <tbody>
-          {r.checks.map((c) => {
-            const kind = c.status as StatusKind;
-            const gov = r.governing?.id === c.id;
-            const valueText = c.id === 'cusp' && !Number.isFinite(c.value) ? DASH : checkValue(c.id, c.value, c.unit, u);
-            const note = checkNote(c, u, r.innerPinSupport) ?? (c.id === 'cusp' && !Number.isFinite(c.value) ? 'no convex lobe to measure' : c.basis);
-            const entry = c.utilization > GREEN_LIMIT + 1e-9 ? fixes?.report?.byCheck.find((b) => b.id === c.id) : undefined;
-            const fixRow = c.utilization > GREEN_LIMIT + 1e-9 && fixes && (entry || fixes.pending) ? (
-              <tr className="fix-row">
-                <td colSpan={5}>
+      <ul className="check-list">
+        {r.checks.map((c) => {
+          const kind = c.status as StatusKind;
+          const gov = r.governing?.id === c.id;
+          const valueText = c.id === 'cusp' && !Number.isFinite(c.value) ? DASH : checkValue(c.id, c.value, c.unit, u);
+          const limitText = checkLimit(c.id, c.limit, c.unit, c.kind, u);
+          const note = checkNote(c, u, r.innerPinSupport) ?? (c.id === 'cusp' && !Number.isFinite(c.value) ? 'no convex lobe to measure' : c.basis);
+          const entry = c.utilization > GREEN_LIMIT + 1e-9 ? fixes?.report?.byCheck.find((b) => b.id === c.id) : undefined;
+          const showFix = c.utilization > GREEN_LIMIT + 1e-9 && fixes && (entry || fixes.pending);
+          return (
+            <li key={c.id} className={`check-item check-${kind}${gov ? ' is-gov' : ''}`}>
+              <div className="ci-head">
+                <span className="ci-name">{c.label}{CHECK_HELP[c.id] && <InfoTip help={CHECK_HELP[c.id]!} label={c.label} />}</span>
+                {gov && <span className="gov-tag">GOVERNING</span>}
+                <StatusChip kind={kind}>{STATUS_WORD[kind]}</StatusChip>
+              </div>
+              <div className="ci-vals">
+                <span className="ci-value">{valueText}</span>
+                <span className="ci-limit">{limitText}</span>
+                <UtilBar value={c.utilization} kind={kind} label={`Utilization ${util(c.utilization)}`} />
+                <span className="util-num" aria-hidden="true">{util(c.utilization)}</span>
+              </div>
+              <p className="ci-basis">{u.text(note)}</p>
+              {showFix && (
+                <div className="ci-fix">
                   {entry && fixes.report && fixes.onApply
                     ? <FixLine entry={entry} report={fixes.report} onApply={fixes.onApply} />
                     : <div className="fix-line"><span className="fix-line-h">How to fix</span> <span className="muted">looking for the smallest change…</span></div>}
-                </td>
-              </tr>
-            ) : null;
-            return (
-              <Fragment key={c.id}>
-              <tr className={gov ? 'is-gov' : undefined}>
-                <th scope="row" data-label="Check">
-                  <span className="check-name">{c.label}{CHECK_HELP[c.id] && <InfoTip help={CHECK_HELP[c.id]!} label={c.label} />}{gov && <span className="gov-tag">GOVERNING</span>}</span>
-                  <span className="check-basis">{u.text(note)}</span>
-                </th>
-                <td className="num" data-label="Value">{valueText}</td>
-                <td className="num" data-label="Limit">{checkLimit(c.id, c.limit, c.unit, c.kind, u)}</td>
-                <td className="util-col" data-label="Utilization">
-                  <div className="util-cell">
-                    <UtilBar value={c.utilization} kind={kind} label={`Utilization ${util(c.utilization)}`} />
-                    <span className="util-num">{util(c.utilization)}</span>
-                  </div>
-                </td>
-                <td data-label="Status"><StatusChip kind={kind}>{STATUS_WORD[kind]}</StatusChip></td>
-              </tr>
-              {fixRow}
-              </Fragment>
-            );
-          })}
-        </tbody>
-      </ResponsiveTable>
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ul>
       {r.warnings.length > 0 && (
         <ul className="plain-list warn-list">
           {r.warnings.map((w) => <li key={w}>{u.text(w)}</li>)}

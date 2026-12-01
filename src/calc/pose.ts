@@ -22,7 +22,9 @@
 //     (torsion, reported separately). A uniform rod cut at fraction t keeps its outboard part (1 - t) as a point mass at
 //     that part's centre.
 
-import { ANGLE_RANGE, computeArm, G, normalizeJointLimits, type ArmInputs, type ArmResult, type DriveType, type JointLimits, type MotionType } from './arm';
+import {
+  ANGLE_RANGE, computeArm, G, normalizeJointLimits, type ArmInputs, type ArmJoint, type ArmResult, type DriveType, type JointLimits, type MotionType,
+} from './arm';
 import { GREEN_LIMIT } from './gearbox';
 
 export type Vec3 = [number, number, number];
@@ -148,13 +150,19 @@ export function wrapDeg(x: number): number {
   return y;
 }
 
-/** Link direction and joint axis of every joint at q = 0 (the worst-case pose). */
+/** Link direction and joint axis of every joint at q = 0 (the worst-case pose). A missing entry counts as a roll. */
 export function zeroPoseFrames(joints: readonly { motion: MotionType }[]): { dir0: Vec3[]; axis0: Vec3[] } {
-  const p = joints.findIndex((j) => j.motion === 'pitch');
+  const p = joints.findIndex((j) => j?.motion === 'pitch');
   const dir0 = joints.map((_, i): Vec3 => (p >= 0 && i >= p ? OUT : UP));
-  const axis0 = joints.map((j, i): Vec3 => (j.motion === 'pitch' ? PITCH_AXIS : j.motion === 'yaw' ? UP : dir0[i]));
+  const axis0 = joints.map((j, i): Vec3 => (j?.motion === 'pitch' ? PITCH_AXIS : j?.motion === 'yaw' ? UP : dir0[i]));
   return { dir0, axis0 };
 }
+
+/** Stand-in for a missing joint entry of a broken (invalid) arm: massless, zero length, a roll, so it moves nothing. */
+const missingJoint = (i: number): ArmJoint => ({
+  id: `J${i + 1}`, name: '', motion: 'roll', drive: 'cycloidal', mass_g: 0, alpha: 0, linkOffset_mm: 0, length_mm: 0, linkMass_g: 0,
+  override: { Treq: null, Tdes: null },
+});
 
 interface El { m: number; r: Vec3; order: number }
 
@@ -164,7 +172,9 @@ interface El { m: number; r: Vec3; order: number }
  * Never throws; every number is finite.
  */
 export function computePose(arm: ArmInputs, anglesDeg: readonly number[], result?: ArmResult): PoseResult {
-  const js = Array.isArray(arm?.joints) ? arm.joints : [];
+  const raw: unknown[] = Array.isArray(arm?.joints) ? arm.joints : [];
+  // a missing joint entry (a broken, invalid arm) reads as a massless, zero-length roll, so nothing throws
+  const js: ArmJoint[] = raw.map((j, i) => (j && typeof j === 'object' ? (j as ArmJoint) : missingJoint(i)));
   const res = result ?? computeArm(arm);
   const n = js.length;
   const { dir0, axis0 } = zeroPoseFrames(js);
@@ -304,7 +314,7 @@ export function posePreset(joints: readonly { motion: MotionType }[], name: Pose
   };
   const seq = table[name] ?? [];
   let k = 0;
-  return joints.map((j) => (j.motion === 'pitch' ? (seq[k++] ?? 0) : 0));
+  return joints.map((j) => (j?.motion === 'pitch' ? (seq[k++] ?? 0) : 0));
 }
 
 // ---------------------------------------------------------------------------
@@ -343,7 +353,7 @@ export function randomPose(joints: readonly { motion: MotionType; limits?: unkno
   let k = 0;
   return joints.map((j) => {
     let lo: number, hi: number;
-    if (j.motion === 'yaw') { lo = -150; hi = 150; } else if (j.motion === 'roll') { lo = -180; hi = 180; } else if (k++ === 0) { lo = 0; hi = 120; } else { lo = -120; hi = 120; }
+    if (j?.motion === 'yaw') { lo = -150; hi = 150; } else if (j?.motion !== 'pitch') { lo = -180; hi = 180; } else if (k++ === 0) { lo = 0; hi = 120; } else { lo = -120; hi = 120; }
     // within the joint limits: the overlap with the tidy range, or the whole limit range when they do not overlap
     const L = jointLimits(j);
     let a = Math.max(lo, L.min);
