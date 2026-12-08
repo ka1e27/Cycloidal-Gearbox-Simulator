@@ -1,5 +1,6 @@
 /* Design tokens: "engineering datasheet". Paper and ink, hairline rules, one safety-orange accent.
-   Light is the default; dark follows the OS unless the user picked a theme. */
+   Light is the default; dark follows the OS unless the user picked a theme.
+   Slightly richer accents and status colors for better visual hierarchy. */
 :root {
   color-scheme: light;
 
@@ -15,25 +16,25 @@
   --rule-strong: #15171b;
 
   /* accent: fills, underlines, markers and focus rings; -ink is for text and button backgrounds (4.5:1 with white) */
-  --accent: #d9480f;
-  --accent-ink: #c2410c;
-  --accent-hover: #a8380a;
+  --accent: #e8590c;
+  --accent-ink: #d9480f;
+  --accent-hover: #c2410c;
   --on-accent: #ffffff;
 
   /* status: solid colour for markers and bars, -ink for text on paper or white (4.5:1) */
-  --ok: #2b8a3e;
-  --ok-ink: #237a35;
-  --warn: #b7791f;
-  --warn-ink: #8a5a0e;
-  --bad: #c92a2a;
+  --ok: #2f9e44;
+  --ok-ink: #2b8a3e;
+  --warn: #e67700;
+  --warn-ink: #d9480f;
+  --bad: #e03131;
   --bad-ink: #c92a2a;
 
   --hl: #f1efe7; /* highlighted table row */
   --fig-fill: #ecebe3;
   --housing-fill: #c9c5b9; /* machined ring housing: clearly darker than the disc fill */
-  --force-0: #f8e3a3;
-  --force-1: #f08a24;
-  --force-2: #b3241c;
+  --force-0: #ffec99;
+  --force-1: #ff922b;
+  --force-2: #c92a2a;
 
   --space-1: 4px;
   --space-2: 8px;
@@ -42,7 +43,7 @@
   --space-5: 24px;
   --space-6: 32px;
 
-  --radius: 2px;
+  --radius: 3px;
   --header-h: 92px;
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
 }
@@ -57,22 +58,22 @@
     --ink-2: #a3a8b0;
     --rule: #2d3137;
     --rule-strong: #e9e7e2;
-    --accent: #f76707;
-    --accent-ink: #f76707;
-    --accent-hover: #ff8a3d;
+    --accent: #ff8c42;
+    --accent-ink: #ff922b;
+    --accent-hover: #ffa94d;
     --on-accent: #141619;
-    --ok: #5cc26f;
-    --ok-ink: #5cc26f;
-    --warn: #e0a93b;
-    --warn-ink: #e0a93b;
+    --ok: #69db7c;
+    --ok-ink: #69db7c;
+    --warn: #ffd43b;
+    --warn-ink: #ffd43b;
     --bad: #ff6b6b;
     --bad-ink: #ff6b6b;
     --hl: #22262b;
     --fig-fill: #262a30;
     --housing-fill: #4b525c; /* clearly lighter than the disc fill */
-    --force-0: #6b5a1c;
-    --force-1: #e58a25;
-    --force-2: #ff5b4d;
+    --force-0: #5c4a1a;
+    --force-1: #ff922b;
+    --force-2: #ff6b6b;
   }
 }
 
@@ -85,20 +86,20 @@
   --ink-2: #a3a8b0;
   --rule: #2d3137;
   --rule-strong: #e9e7e2;
-  --accent: #f76707;
-  --accent-ink: #f76707;
-  --accent-hover: #ff8a3d;
+  --accent: #ff8c42;
+  --accent-ink: #ff922b;
+  --accent-hover: #ffa94d;
   --on-accent: #141619;
-  --ok: #5cc26f;
-  --ok-ink: #5cc26f;
-  --warn: #e0a93b;
-  --warn-ink: #e0a93b;
+  --ok: #69db7c;
+  --ok-ink: #69db7c;
+  --warn: #ffd43b;
+  --warn-ink: #ffd43b;
   --bad: #ff6b6b;
   --bad-ink: #ff6b6b;
   --hl: #22262b;
   --fig-fill: #262a30;
   --housing-fill: #4b525c;
-  --force-0: #6b5a1c;
-  --force-1: #e58a25;
-  --force-2: #ff5b4d;
+  --force-0: #5c4a1a;
+  --force-1: #ff922b;
+  --force-2: #ff6b6b;
 }
