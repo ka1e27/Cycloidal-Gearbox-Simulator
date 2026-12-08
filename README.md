@@ -27,6 +27,12 @@ The app is a one-screen workbench:
 The calculation engine in `src/calc/` reproduces `reference/cycloidal_disc_check.py`. The test
 suite checks it against the validation cases in `docs/SPEC.md`.
 
+## Documentation
+
+- [Theory and assumptions](docs/THEORY.md) — how the model works in plain language.
+- [Rough BOM and cost notes](docs/BOM.md) — order-of-magnitude parts list and pricing.
+- [Full specification](docs/SPEC.md) — exact formulas and validation numbers.
+
 ## Development
 
 ```bash
