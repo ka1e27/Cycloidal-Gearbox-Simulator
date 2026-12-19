@@ -216,7 +216,7 @@ function MenuButton() {
           <h2 id={`${menuId}-t`} className="dialog-title">Reset to defaults?</h2>
           <p className="dialog-text">
             This restores the default arm, all four joint presets and the Custom slot, and clears your saved session.
-            Display settings stay: units, theme, the layout, the 3D pose and the DXF export options.
+            The DXF export options go back to their defaults too. Display settings stay: units, theme, the layout and the 3D pose.
             Export a JSON first if you want to keep your current values.
           </p>
           <div className="dialog-actions">

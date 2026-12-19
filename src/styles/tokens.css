@@ -15,19 +15,22 @@
   --rule: #d8d5cc;
   --rule-strong: #15171b;
 
-  /* accent: fills, underlines, markers and focus rings; -ink is for text and button backgrounds (4.5:1 with white) */
+  /* accent: fills, underlines, markers and focus rings; -ink is for text and button backgrounds. Every -ink keeps 4.5:1
+     on paper, surface, sunken, hl and the accent-tinted selected row (the richer palette darkened just enough, same hue);
+     white button text on --accent-ink is 5.8:1. */
   --accent: #e8590c;
-  --accent-ink: #d9480f;
-  --accent-hover: #c2410c;
+  --accent-ink: #b63c0d;
+  --accent-hover: #98320a;
   --on-accent: #ffffff;
 
-  /* status: solid colour for markers and bars, -ink for text on paper or white (4.5:1) */
-  --ok: #2f9e44;
-  --ok-ink: #2b8a3e;
-  --warn: #e67700;
-  --warn-ink: #d9480f;
+  /* status: solid colour for markers and bars (3:1 on paper), -ink for text (4.5:1 as above). Marginal stays amber so it
+     never reads as the orange accent. */
+  --ok: #2d9641;
+  --ok-ink: #257535;
+  --warn: #b37400;
+  --warn-ink: #8e5c00;
   --bad: #e03131;
-  --bad-ink: #c92a2a;
+  --bad-ink: #c32929;
 
   --hl: #f1efe7; /* highlighted table row */
   --fig-fill: #ecebe3;
@@ -44,6 +47,8 @@
   --space-6: 32px;
 
   --radius: 3px;
+  /* drop shadows stay dark in both themes */
+  --shadow-ink: #0a0c0e;
   --header-h: 92px;
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
 }

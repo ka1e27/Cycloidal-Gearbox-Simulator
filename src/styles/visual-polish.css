@@ -13,12 +13,12 @@
   transition: background-color 0.12s var(--ease), border-color 0.12s var(--ease), color 0.12s var(--ease), box-shadow 0.12s var(--ease);
 }
 
-/* Stronger selected / hover feedback on the rail */
+/* Stronger selected / hover feedback on the rail (is-sel sits on the row, so the hover rule skips selected rows) */
 .rail-row.is-sel > .rail-main {
   background: color-mix(in srgb, var(--accent) 8%, var(--hl));
   box-shadow: inset 3px 0 0 var(--accent);
 }
-.rail-row:hover > .rail-main:not(.is-sel) {
+.rail-row:not(.is-sel):hover > .rail-main {
   background: color-mix(in srgb, var(--hl) 80%, transparent);
 }
 
@@ -31,33 +31,34 @@
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 12%, transparent);
 }
 .dot-fail,
-.st-sq.dot-fail {
+.st-fail .st-sq {
   box-shadow: 0 0 0 1px var(--bad), 0 0 6px color-mix(in srgb, var(--bad) 40%, transparent);
 }
 .dot-marginal,
-.st-sq.dot-marginal {
+.st-marginal .st-sq {
   box-shadow: 0 0 0 1px var(--warn), 0 0 6px color-mix(in srgb, var(--warn) 35%, transparent);
 }
 
 /* Inspector badge: more presence */
 .insp-badge {
   border-radius: 0 4px 4px 0;
-  box-shadow: 0 1px 0 color-mix(in srgb, var(--ink) 6%, transparent);
+  box-shadow: 0 1px 0 color-mix(in srgb, var(--shadow-ink) 6%, transparent);
 }
 .insp-badge-ok { border-left-width: 4px; }
 .insp-badge-marginal { border-left-width: 4px; }
 .insp-badge-fail { border-left-width: 4px; }
 
-/* Cards and panels: gentle elevation */
+/* Cards and panels: gentle elevation (a dark shadow in both themes: --ink is near-white in dark mode, which glowed).
+   No hover lift: cards are not clickable, and the inspector's sections are flat. */
 .card,
 .panel,
 .hero.card,
 .dialog {
-  box-shadow: 0 1px 2px color-mix(in srgb, var(--ink) 6%, transparent);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--shadow-ink) 6%, transparent);
 }
-.card:hover,
-.panel:hover {
-  box-shadow: 0 2px 6px color-mix(in srgb, var(--ink) 10%, transparent);
+.insp-sec-body .card:not(.hero),
+.insp-sec-body .panel {
+  box-shadow: none;
 }
 
 /* Header title: subtle accent underline on the word "Simulator" feel */
@@ -98,7 +99,7 @@
 /* Assumptions dialog: softer edges */
 .assumptions-dlg {
   border-radius: 6px;
-  box-shadow: 0 8px 32px color-mix(in srgb, var(--ink) 18%, transparent);
+  box-shadow: 0 8px 32px color-mix(in srgb, var(--shadow-ink) 18%, transparent);
 }
 
 /* Empty / loading states: a bit more breathing room */

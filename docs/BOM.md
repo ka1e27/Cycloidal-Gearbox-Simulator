@@ -9,12 +9,17 @@ These are order-of-magnitude estimates for a single joint gearbox using the defa
 | 6061-T6 aluminium plate 6.35 mm | 2 discs + 2 housing plates | $8–12 | Water-jet or CNC |
 | Outer pins (M3 shoulder bolts or bolts + bushings) | Zp (e.g. 18) | $0.30–0.80 each | Prefer shoulder bolts if available |
 | Inner standoffs (M3 × 5 mm OD) | Zw (e.g. 6) | $0.40–0.70 each | Stainless preferred |
-| Eccentric bearing (61800 or equivalent) | 1 | $4–8 | Verify C/C0 on datasheet |
-| Output / tie-ring plate | 1 | $2–4 | Aluminium |
-| Fasteners, washers, Loctite | set | $2–3 | |
-| Motor coupling / cam | 1 | $3–6 | |
+| Eccentric bearing (61800 or equivalent) | 1 per disc (2) | $4–8 | Verify C/C0 on datasheet |
+| Eccentric cam | 1 per disc (2), 180° apart | small | Drawn by the app's DXF export |
+| Output plate + tie ring | 2 | $2–4 each | Aluminium |
+| Input shaft bearings | 2 | $1–3 each | Small deep-groove (e.g. 688), supporting the eccentric shaft |
+| Output bearing | 1–2 | $5–15 (thin deep-groove pair) to $40+ (crossed roller) | Carries the arm: size it from the output-bearing loads in the app's Loads section |
+| Fasteners, washers, Loctite | set | $2–3 | Includes two screws per inner standoff |
+| Motor coupling | 1 | $3–6 | |
 
-**Rough total hardware (one joint, metal):** $25–45
+**Rough total hardware (one joint, metal):** about $30–60, plus the output bearing and the motor.
+
+A one-disc gearbox needs one eccentric bearing, one cam and one disc fewer.
 
 ## Polymer (3D-printed) version
 

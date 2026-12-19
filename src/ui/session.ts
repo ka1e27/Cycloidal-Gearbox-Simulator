@@ -527,13 +527,50 @@ export function migrateDxfTolerance(s: Session, dxfRaw: unknown): Session {
   return changed ? { ...s, gearboxes } : s;
 }
 
-function storedDxfOptions(): unknown {
+/** The DXF panel's stored options as parsed JSON (null when there are none or they cannot be read). */
+export function storedDxfOptions(): unknown {
   try {
     const t = window.localStorage.getItem(DXF_OPTIONS_KEY);
     return t ? JSON.parse(t) : null;
   } catch {
     return null;
   }
+}
+
+/** Fired on window when the stored DXF options were replaced (Import JSON) or cleared (Reset): a mounted panel reloads. */
+export const DXF_OPTIONS_EVENT = 'cgd-dxf-options';
+
+/**
+ * The DXF export options that belong to a design (cam shaft bore, plate outline, housing holes, pocket depth, curve
+ * resolution ...). The length unit follows the app and the clearances are gearbox inputs, so neither is carried.
+ */
+const DXF_OPTION_KEYS = [
+  'pointsPerLobe', 'maxChordError', 'discHoleClearance', 'shaftDia', 'bearingBore', 'housingCentreHole', 'housingCentreDia',
+  'plateOutlineDia', 'outputCentreHole', 'outputCentreDia', 'housingHoleCount', 'housingHoleDia', 'standoffPocketDepth',
+] as const;
+
+/**
+ * DXF options from a file or storage, reduced to the known keys with plain values (finite number, boolean or null).
+ * The panel validates and normalizes them again when it loads them. Null for anything that is not an object.
+ */
+export function sanitizeDxfOptions(raw: unknown): Record<string, number | boolean | null> | null {
+  if (!isObj(raw)) return null;
+  const out: Record<string, number | boolean | null> = {};
+  for (const k of DXF_OPTION_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(raw, k)) continue;
+    const v = raw[k];
+    if (v === null || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) out[k] = v;
+  }
+  return out;
+}
+
+/** Replace the stored DXF options (null: back to the defaults) and tell a mounted DXF panel. Never throws. */
+export function writeDxfOptions(o: Record<string, number | boolean | null> | null): void {
+  try {
+    if (o == null) window.localStorage.removeItem(DXF_OPTIONS_KEY);
+    else window.localStorage.setItem(DXF_OPTIONS_KEY, JSON.stringify(o));
+  } catch { /* storage blocked: the panel keeps what it has */ }
+  try { window.dispatchEvent(new Event(DXF_OPTIONS_EVENT)); } catch { /* no window */ }
 }
 
 export function loadSession(): Session {
@@ -580,23 +617,30 @@ export function clearSavedSession(): void {
 /** Export format 2: the arm is a joint list. Format 1 files (fixed five-joint arm) still import. */
 export const EXPORT_VERSION = 2;
 
-export function exportSession(s: Session): string {
+/** `dxfOptions`: the DXF panel's stored options (storedDxfOptions()), written into the file when there are any. */
+export function exportSession(s: Session, dxfOptions?: unknown): string {
   const { arm, gearboxes, presetBase, useArmLoads, selected, advisor, advisorLocks } = s;
+  const dxf = sanitizeDxfOptions(dxfOptions);
   return JSON.stringify(
     {
       app: APP_ID,
       version: EXPORT_VERSION,
       exportedAt: new Date().toISOString(),
-      note: 'All values in this file are SI: lengths in mm, masses in g, forces in N, torques in N*m, stresses in MPa, whatever display units were selected. The arm is an ordered list of joints; gearboxes, useArmLoads and advisorLocks are keyed by joint id.',
+      note: 'All values in this file are SI: lengths in mm, masses in g, forces in N, torques in N*m, stresses in MPa, whatever display units were selected. The arm is an ordered list of joints; gearboxes, useArmLoads and advisorLocks are keyed by joint id. dxfOptions holds the DXF export settings.',
       arm, gearboxes, presetBase, useArmLoads, selected, advisor, advisorLocks,
+      ...(dxf && Object.keys(dxf).length ? { dxfOptions: dxf } : {}),
     },
     null,
     2,
   );
 }
 
+/**
+ * `dxfOptions`: the DXF export settings carried by the file (sanitized), or undefined when the file has none (older
+ * exports), in which case the current settings stay.
+ */
 export type ImportOutcome =
-  | { ok: true; session: Session; issues: string[] }
+  | { ok: true; session: Session; issues: string[]; dxfOptions?: Record<string, number | boolean | null> }
   | { ok: false; error: string };
 
 /** Parse an exported file. Bad files give a friendly error; odd values are normalized and reported. */
@@ -627,7 +671,8 @@ export function importSession(text: string, current: Session): ImportOutcome {
     const e = validateGearboxInputs(gearboxOf(merged, s)).errors;
     if (e.length) issues.push(`${slotLabel(merged.arm, s)}: ${e[0]}`);
   }
-  return { ok: true, session: merged, issues };
+  const dxf = isObj(raw) && 'dxfOptions' in raw ? sanitizeDxfOptions(raw.dxfOptions) : null;
+  return { ok: true, session: merged, issues, ...(dxf ? { dxfOptions: dxf } : {}) };
 }
 
 // ---------------------------------------------------------------------------

@@ -132,6 +132,9 @@ button:disabled, input:disabled { cursor: not-allowed; }
 @media (max-width: 520px) {
   .tb-title { white-space: normal; font-size: 11px; letter-spacing: 0.1em; line-height: 1.25; max-width: 150px; }
   .units-trigger-text { display: none; }
+  /* without its label the units menu button joins the mm | in switch as a third segment, so it reads as "more units" */
+  .units { gap: 0; }
+  .units-trigger { height: 30px; padding: 0 7px; border: 1px solid var(--field-border); border-left: 0; }
   .tb-right { gap: 2px; }
   .tab { font-size: 13px; }
   .tab-num { font-size: 10.5px; }

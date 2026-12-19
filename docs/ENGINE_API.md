@@ -594,6 +594,13 @@ Export/localStorage store `arm` as the joint list and key everything per joint b
 parts agree with the arm (new cycloidal joint: gearbox from `closestPresetId` of its arm-model T_req, toggle on, default locks; removed joint: all its state deleted;
 `selected` falls back to the first gearbox joint, or `custom`). `armPose` (`'ready' | 'worst'`) is display-only drawing state and is not exported.
 
+**DXF export settings.** The DXF panel keeps its own options in localStorage (`DXF_OPTIONS_KEY`). Export JSON writes them as
+`dxfOptions` (`exportSession(session, storedDxfOptions())`), reduced by `sanitizeDxfOptions` to the design settings (cam shaft,
+bearing bore, plate outline, centre holes, housing holes, pocket depth, curve resolution) with finite-number, boolean or null
+values; the length unit follows the app and the clearances are gearbox inputs, so neither is written. `importSession` returns them
+as `dxfOptions` and the store writes them with `writeDxfOptions` (a file without the field leaves the current settings); Reset
+clears them. Both fire `DXF_OPTIONS_EVENT`, so a mounted panel reloads.
+
 **Id-keyed maps.** Every per-joint map (gearboxes, locks, toggles, preset base, and the store's solver results, fix and tolerance
 lookups) is read with `ownGet(map, id)` and written with `ownSet`, so an id that is also an `Object.prototype` name (`constructor`,
 `toString`, `__proto__`) gets its own entries and never reads a function. `gearboxOf` and `locksOf(session, slot)` fall back to the

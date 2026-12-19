@@ -13,13 +13,14 @@ import {
   type PartDrawing,
 } from '../../export/parts';
 import { DXF_HELP } from '../help';
+import { DXF_OPTIONS_EVENT, DXF_OPTIONS_KEY } from '../session';
 import { useStore } from '../store';
 import { NumberField } from './NumberField';
 import { Advanced, Button, Card, FieldRow, Notice, Segmented } from './primitives';
 import { InfoTip } from './InfoTip';
 import '../../styles/export.css';
 
-const STORAGE_KEY = 'cycloid-calc-dxf-options-v1';
+const STORAGE_KEY = DXF_OPTIONS_KEY;
 
 /** Allowances survive a reload (units do not: they follow the app's length unit). */
 function loadOptions(): ExportOptions {
@@ -78,6 +79,13 @@ export function ExportDxfPanel({
   // follow the app's length unit when it changes
   useEffect(() => {
     setOpts((o) => (o.units === appUnit ? o : { ...o, units: appUnit }));
+  }, [appUnit]);
+
+  // Import JSON replaced the stored options, or Reset cleared them: show what is stored now
+  useEffect(() => {
+    const reload = () => setOpts({ ...loadOptions(), units: appUnit });
+    window.addEventListener(DXF_OPTIONS_EVENT, reload);
+    return () => window.removeEventListener(DXF_OPTIONS_EVENT, reload);
   }, [appUnit]);
 
   const patch = (p: Partial<ExportOptions>) =>

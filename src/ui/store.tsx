@@ -38,6 +38,8 @@ import {
   reconcileSession,
   revertUndo,
   saveSession,
+  storedDxfOptions,
+  writeDxfOptions,
   slotExists,
   undoEntryFor,
   clearSavedSession,
@@ -421,7 +423,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const exportJson = useCallback(() => {
     try {
-      const blob = new Blob([exportSession(stateRef.current)], { type: 'application/json' });
+      // the DXF export settings travel with the design
+      const blob = new Blob([exportSession(stateRef.current, storedDxfOptions())], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -448,6 +451,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     forgetUndo();
     newEpoch();
     dispatch({ type: 'replace', session: out.session });
+    // a file that carries DXF settings brings them along; an older file without them leaves the current ones
+    if (out.dxfOptions) writeDxfOptions(out.dxfOptions);
     setAdvisorRun(idleRun);
     setSolverMemo(emptyMemo());
     if (out.issues.length) {
@@ -464,6 +469,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setAdvisorRun(idleRun);
     setSolverMemo(emptyMemo());
     clearSavedSession();
+    writeDxfOptions(null);
     notify('success', 'Everything is back to the default values.');
   }, [notify, forgetUndo, newEpoch]);
 
