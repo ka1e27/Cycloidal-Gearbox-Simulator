@@ -11,7 +11,8 @@ import {
 } from '../calc';
 import { util } from './format';
 import { motorUsable } from './motorUi';
-import { CUSTOM, computeArmResult, effectiveInputs, ownGet, type Session, type Slot } from './session';
+import { fixDone } from './plain';
+import { CUSTOM, computeArmResult, effectiveInputs, ownGet, waitsForArm, type Session, type Slot } from './session';
 import { useStore } from './store';
 import { useToleranceVersion } from './tolerance';
 import { modelFor } from './workbench/status';
@@ -42,7 +43,8 @@ function slotsOf(s: Session): (Want & { needed: boolean })[] {
   const out: (Want & { needed: boolean })[] = [];
   const add = (slot: Slot, motor: MotorSpec | null) => {
     const inputs = effectiveInputs(s, slot, arm);
-    out.push({ slot, key: fixKey(inputs, motor), inputs, motor, needed: needsFixes(inputs, motor) });
+    // a joint that waits for the arm has nothing to fix in its gearbox yet
+    out.push({ slot, key: fixKey(inputs, motor), inputs, motor, needed: !waitsForArm(s, slot, arm) && needsFixes(inputs, motor) });
   };
   for (const j of s.arm.joints) if (j.drive === 'cycloidal') add(j.id, motorUsable(j) ? j.motor! : null);
   add(CUSTOM, null);
@@ -53,6 +55,8 @@ interface FixesValue {
   /** Per slot: the key of its current inputs and whether a search is needed */
   slots: Record<string, { key: string; needed: boolean }>;
   reports: Record<string, FixReport>;
+  /** Per slot: its last finished report. It stays on screen while the next search runs, so the page does not jump while typing */
+  last: Record<string, FixReport>;
 }
 
 const Ctx = createContext<FixesValue | null>(null);
@@ -65,8 +69,17 @@ export function FixesProvider({ children }: { children: ReactNode }) {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const list = useMemo(() => slotsOf(d), [armIn, gearboxes, useArmLoads, presetBase, tv]);
   const [reports, setReports] = useState<Record<string, FixReport>>({});
+  const last = useRef<Record<string, FixReport>>(Object.create(null));
   const job = useRef<{ key: string; job: CalcJob<FixReport> } | null>(null);
   const sel = state.wb.sel;
+
+  useEffect(() => {
+    for (const w of list) {
+      const r = reports[w.key];
+      if (!w.needed) delete last.current[w.slot];
+      else if (r) last.current[w.slot] = r;
+    }
+  }, [list, reports]);
 
   useEffect(() => {
     const wanted = list.filter((w) => w.needed);
@@ -107,48 +120,90 @@ export function FixesProvider({ children }: { children: ReactNode }) {
     for (const w of list) o[w.slot] = { key: w.key, needed: w.needed };
     return o;
   }, [list]);
-  const value = useMemo(() => ({ slots, reports }), [slots, reports]);
+  const value = useMemo(() => ({ slots, reports, last: last.current }), [slots, reports]);
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
 
 export interface SlotFixes {
-  /** Some check is above 0.85 */
-  needed: boolean;
-  /** The report for the current inputs (null while it is being computed, or when not needed) */
+  /** What the search found; null when there is nothing to fix. While `pending` it is the report of the values before, or null */
   report: FixReport | null;
+  /** A search for the current values is on its way. The fixes on screen cannot be applied until it is done */
   pending: boolean;
 }
 
-const NONE: SlotFixes = { needed: false, report: null, pending: false };
+const NONE: SlotFixes = { report: null, pending: false };
 
-/** Fix report of a gearbox slot for its current inputs. */
-export function useFixes(slot: Slot | null): SlotFixes {
+/** What the search found for a slot, whether something needs fixing or not. */
+function useSearch(slot: Slot | null): SlotFixes {
   const v = useContext(Ctx);
   if (!v || !slot) return NONE;
   const s = ownGet(v.slots, slot);
   if (!s || !s.needed) return NONE;
-  const report = ownGet(v.reports, s.key) ?? null;
-  return { needed: true, report: report && report.valid ? report : null, pending: !report };
+  const fresh = ownGet(v.reports, s.key) ?? null;
+  const report = fresh ?? ownGet(v.last, slot) ?? null;
+  return { report: report && report.valid ? report : null, pending: !fresh };
 }
 
-/** True when some single change gets every check of this joint's gearbox to the target (rail mark). */
+/** The motor of the joint has too little torque or speed. */
+const motorShort = (report: FixReport): boolean => (report.motorUtil ?? 0) > 1;
+
+/**
+ * Does anything in this report need fixing? A motor between 85% and 100% of its torque does not: it drives the joint, and
+ * Motor & ratio offers the ratio that gives it more room (useRatioFix).
+ */
+export function needsWork(report: FixReport): boolean {
+  return report.byCheck.some((c) => c.id !== 'motor') || motorShort(report);
+}
+
+/** Fix report of a gearbox slot for its current inputs. */
+export function useFixes(slot: Slot | null): SlotFixes {
+  const { report, pending } = useSearch(slot);
+  return { report: report && needsWork(report) ? report : null, pending };
+}
+
+/** The ratio that gives the motor of a joint the torque or the room it lacks. */
+export function useRatioFix(slot: Slot): { fix: Fix | null; pending: boolean } {
+  const s = useSearch(slot);
+  return { fix: s.report?.fixes.find((f) => f.field === 'Zp') ?? null, pending: s.pending };
+}
+
+/**
+ * A change solves a joint when it gets every check to the target. For a motor that falls short the new ratio counts too when
+ * everything holds with it, because the recommended one often leaves the motor just above the target.
+ */
+export function solves(f: Fix, report: FixReport): boolean {
+  return f.passesTarget || (f.field === 'Zp' && f.newMaxUtil <= 1 && motorShort(report));
+}
+
+/** The one change that solves a joint, or null when it takes more than one. */
+export function oneFix(report: FixReport | null): Fix | null {
+  return report?.fixes.find((f) => solves(f, report)) ?? null;
+}
+
+/** True when one change solves this joint (rail mark). */
 export function useFixAvailable(slot: Slot): boolean {
-  const f = useFixes(slot);
-  return !!f.report?.fixes.some((x) => x.passesTarget);
+  return !!oneFix(useFixes(slot).report);
 }
 
-/** Apply a fix to a slot as one undoable step. */
+/** Apply a fix to a slot as one undoable step. A fix of the values before, while the next search runs, does nothing. */
 export function useApplyFix() {
   const { applyGearboxChange, state, u } = useStore();
+  const v = useContext(Ctx);
   return useCallback((slot: Slot, fix: Fix) => {
+    const now = v && ownGet(v.slots, slot);
+    if (!v || !now || !ownGet(v.reports, now.key)?.fixes.includes(fix)) return;
+    delete v.last[slot]; // it is done: do not offer it again while the next search runs
     const who = slot === CUSTOM ? 'Custom gearbox' : (() => {
       const i = state.arm.joints.findIndex((j) => j.id === slot);
       const j = state.arm.joints[i];
       return j ? `J${i + 1}${j.name.trim() ? ` ${j.name.trim()}` : ''}` : slot;
     })();
-    const result = fix.passesTarget ? `every check now passes (max ${util(fix.newMaxUtil)})` : `max utilization ${util(fix.newMaxUtil)}`;
-    applyGearboxChange(slot, (g) => ({ ...g, ...fix.patch }), u.text(`${who}: ${fix.label} ${fix.from} → ${fix.to}; ${result}.`));
-  }, [applyGearboxChange, state.arm.joints, u]);
+    const done = fixDone(fix);
+    // the ratio is for the joint with its motor, any other change for the gearbox alone
+    const result = fix.field === 'Zp' && fix.passesLimit ? `Nothing is above ${util(fix.newMaxUtil)} of its limit now.`
+      : fix.gearboxUtil <= 1 ? `Every check passes, the highest at ${util(fix.gearboxUtil)} of its limit.` : `The highest check is now at ${util(fix.gearboxUtil)} of its limit.`;
+    applyGearboxChange(slot, (g) => ({ ...g, ...fix.patch }), u.text(`${who}: ${done.charAt(0).toLowerCase()}${done.slice(1)}. ${result}`));
+  }, [applyGearboxChange, state.arm.joints, u, v]);
 }
 
 // ---------------------------------------------------------------------------
@@ -163,17 +218,47 @@ export function fixesByField(report: FixReport | null): Partial<Record<FixField,
   return out;
 }
 
-/** "4 fixes" / "2 fixes, 3 partial" / "3 partial" for badges; null when there is nothing. */
-export function fixCountText(fixes: Fix[]): string | null {
-  const pass = fixes.filter((f) => f.passesTarget).length;
-  const help = fixes.length - pass;
-  if (!fixes.length) return null;
-  if (pass && help) return `${pass} fix${pass > 1 ? 'es' : ''}, ${help} partial`;
-  if (pass) return `${pass} fix${pass > 1 ? 'es' : ''}`;
-  return `${help} partial`;
+/** The change is enough for the gearbox's own checks, whatever its motor does. */
+export const fixesGearbox = (f: Fix): boolean => f.gearboxUtil <= GREEN_LIMIT + 1e-9;
+
+/** What a change does for the gearbox: "passes", or where its highest check ends up. */
+export const fixResultText = (f: Fix): string => (fixesGearbox(f) ? 'passes' : util(f.gearboxUtil));
+
+/**
+ * A change is enough for what it is about: the gear ratio for a motor that falls short, any other one for the gearbox. Only
+ * the ratio can help a motor, so the motor's number would just hide what the others do.
+ */
+export function settles(f: Fix, report: FixReport): boolean {
+  return (f.field === 'Zp' && motorShort(report)) || fixesGearbox(f);
 }
 
-/** Result text of a fix: "passes" or the max utilization it reaches. */
-export function fixResultText(f: Fix): string {
-  return f.passesTarget ? 'passes' : util(f.newMaxUtil);
+const gearboxToo = (report: FixReport): boolean => report.byCheck.some((c) => c.id !== 'motor');
+
+/** What the button at a field promises: "fixes it", which of the two it fixes when the motor falls short too, or "helps (to 92%)". */
+export function fixWord(f: Fix, report: FixReport): string {
+  if (!settles(f, report)) return `helps (to ${util(f.gearboxUtil)})`;
+  if (!motorShort(report) || !gearboxToo(report)) return 'fixes it';
+  return f.field !== 'Zp' ? 'fixes the gearbox' : fixesGearbox(f) ? 'fixes both' : 'fixes the motor';
+}
+
+/** The note on top of Gearbox design: what the marked fields are for. */
+export function fixIntro(report: FixReport): string {
+  const press = 'Click a button to apply the change; you can undo it.';
+  const combine = 'combine two, or let the Design Advisor find a design.';
+  const own = report.fixes.filter((f) => f.field !== 'Zp');
+  const enough = own.some(fixesGearbox);
+  const gearbox = `No single field fixes this gearbox. The marked ones help the most: ${combine}`;
+  if (!motorShort(report)) return report.fixes.some(fixesGearbox) ? `Any one of the marked fields can fix this gearbox. ${press}` : gearbox;
+  if (own.length === report.fixes.length) return `${enough ? 'Any one of the marked fields is enough for the gearbox.' : gearbox} The motor falls short too: see Motor & ratio.`;
+  if (!gearboxToo(report)) return `Another gear ratio is all this joint needs. ${press}`;
+  const rest = enough ? `Any one of the other marked fields is enough for the gearbox. ${press}` : own.length ? `The other marked fields help the gearbox the most: ${combine}` : press;
+  return `The gear ratio is marked for the motor, which falls short. ${rest}`;
+}
+
+/** "4 fixes", or "3 partial fixes" when no single change is enough; null when there is nothing. */
+export function fixCountText(fixes: Fix[], report: FixReport): string | null {
+  const pass = fixes.filter((f) => settles(f, report)).length;
+  if (!fixes.length) return null;
+  const n = pass || fixes.length;
+  return `${n} ${pass ? '' : 'partial '}fix${n > 1 ? 'es' : ''}`;
 }

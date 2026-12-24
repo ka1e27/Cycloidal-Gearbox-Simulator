@@ -14,11 +14,14 @@ export function PinForceChart({
   peak,
   theme,
   thetaDeg,
+  teeth = false,
 }: {
   pins: DiscPin[] | null;
   peak: number;
   theme: 'light' | 'dark';
   thetaDeg: number;
+  /** A machined ring: its teeth take the place of the pins */
+  teeth?: boolean;
 }) {
   const u = useU();
   const [ref, W] = useWidth<HTMLDivElement>(560);
@@ -39,7 +42,8 @@ export function PinForceChart({
   const every = slot >= 22 ? 1 : slot >= 13 ? 2 : slot >= 8 ? 3 : 5;
   const loaded = pins.filter((p) => p.loaded);
   const maxNow = Math.max(0, ...pins.map((p) => p.force));
-  const desc = `Force on each of ${n} outer pins at input angle ${num(thetaDeg, 0)} degrees. ${loaded.length} pins are loaded, the largest force is ${u.fu('force', maxNow, { dp: 0 })}.`;
+  const [one, many] = teeth ? ['Tooth', 'ring teeth'] : ['Pin', 'outer pins'];
+  const desc = `Force on each of ${n} ${many} at input angle ${num(thetaDeg, 0)} degrees. ${loaded.length} are loaded, the largest force is ${u.fu('force', maxNow, { dp: 0 })}.`;
   return (
     <div ref={ref} className="chart">
       <svg width={W} height={H} viewBox={`0 0 ${W} ${H}`} role="img" aria-label={desc}>
@@ -65,7 +69,7 @@ export function PinForceChart({
                 className={p.loaded ? 'ch-bar' : 'ch-bar is-unloaded'}
                 style={p.loaded ? { fill: forceColor(peak > 0 ? p.force / peak : 0, theme) } : undefined}
               >
-                <title>{`Pin ${p.index + 1}: ${p.loaded ? u.fu('force', p.force, { dp: 1 }) : 'unloaded'}`}</title>
+                <title>{`${one} ${p.index + 1}: ${p.loaded ? u.fu('force', p.force, { dp: 1 }) : 'unloaded'}`}</title>
               </rect>
               {i % every === 0 && (
                 <text className="ch-axis" x={cx} y={H - 10} textAnchor="middle">{p.index + 1}</text>

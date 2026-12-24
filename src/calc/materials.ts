@@ -77,7 +77,7 @@ export const MATERIALS: readonly Material[] = [
     id: 'al-6061',
     name: 'Aluminum 6061-T6',
     E: 69000, nu: 0.33, Sy: 276, sigmaF: 104, density: 2.70, kind: 'metal', family: 'metal', form: 'plate',
-    note: 'SPEC default disc material. Sparse contact-fatigue data: treat life results as marginal.',
+    note: 'The default disc material. Its contact-fatigue data is sparse, so treat the fatigue checks as a rough guide.',
   },
   {
     id: 'al-7075',

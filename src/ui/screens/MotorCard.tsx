@@ -1,37 +1,30 @@
-// "Motor & ratio" card of a cycloidal joint (CLAUDE.md Addition 8): recommended ratio vs the current one, the torque the
-// motor delivers through each, the overload warning, and a one-click "Use recommended ratio".
-import { analyzeJointMotor, type GearboxInputs } from '../../calc';
+// What the entered motor means for a cycloidal joint (CLAUDE.md Addition 8), under the motor fields: recommended ratio vs
+// the current one, the torque the motor delivers through each, the overload warning, and a one-click "use this ratio".
+import { ADVISOR_ZP_RANGE, analyzeJointMotor, type GearboxInputs } from '../../calc';
 import { InfoTip } from '../components/InfoTip';
-import { Advanced, Button, Card, DataTable, Notice, StatusChip } from '../components/primitives';
-import { fixed } from '../format';
+import { OnceButton } from '../components/OnceButton';
+import { Advanced, Button, DataTable, Notice, StatusChip } from '../components/primitives';
+import { fixed, util } from '../format';
 import { HELP } from '../help';
 import { motorChip, rescaleEForZp } from '../motorUi';
 import type { AdvisorLockState } from '../advisorLocks';
 import { slotLabel, type Slot } from '../session';
+import { modelFor, plainMotor } from '../workbench/status';
 import { useStore } from '../store';
-import { FixChip } from '../components/FixChips';
-import { useApplyFix, useFixes } from '../fixes';
+import { fixCostText } from '../components/FixChips';
+import { useApplyFix, useRatioFix } from '../fixes';
 
-/** `inline`: shown under the motor fields in the inspector, so the "enter / edit motor" links are left out. */
-export function MotorCard({ slot, eff, inline }: { slot: Slot; eff: GearboxInputs; inline?: boolean }) {
+/** The engine lists what falls short in sentences; the one about the speed starts like this. */
+const isSpeedProblem = (p: string) => p.startsWith('Too slow');
+
+export function MotorCard({ slot, eff }: { slot: Slot; eff: GearboxInputs }) {
   const { state, applyGearboxChange, openSection, runAdvisor, u } = useStore();
-  const fx = useFixes(slot);
+  const { fix: ratioFix, pending } = useRatioFix(slot);
   const applyFix = useApplyFix();
   const joint = state.arm.joints.find((j) => j.id === slot);
   if (!joint || joint.drive !== 'cycloidal') return null; // Custom has no joint, so no motor
 
-  const spec = joint.motor;
-  if (!spec) {
-    if (inline) return null;
-    return (
-      <Card title="Motor & ratio" className="motor-card">
-        <div className="motor-empty">
-          <p className="card-sub">Enter this joint{'’'}s motor torque in its Motor & ratio section to get a recommended gear ratio and a check of the torque it delivers.</p>
-          <Button size="sm" variant="secondary" onClick={() => openSection('motor', slot)}>Enter motor</Button>
-        </div>
-      </Card>
-    );
-  }
+  if (!joint.motor) return null; // the fields above ask for one
 
   const info = analyzeJointMotor(joint, { Treq: eff.Treq, Tdes: eff.Tdes }, eff.Zp);
   const rec = info?.recommendation ?? null;
@@ -41,32 +34,26 @@ export function MotorCard({ slot, eff, inline }: { slot: Slot; eff: GearboxInput
   const curRatio = Number.isInteger(eff.Zp) && eff.Zp >= 2 ? eff.Zp - 1 : null;
   const recZp = rec?.Zp ?? null;
   const same = recZp != null && recZp === eff.Zp;
-  const specLine = [
-    spec.name ?? 'Motor',
-    spec.Tpeak_Nm != null ? `${u.fu('torque', spec.Tpeak_Nm, { trim: true })} peak` : null,
-    spec.Tcont_Nm != null ? `${u.fu('torque', spec.Tcont_Nm, { trim: true })} continuous` : null,
-    spec.maxSpeed_rpm != null ? `${spec.maxSpeed_rpm} rpm` : null,
-    spec.requiredSpeed_degps != null ? `${spec.requiredSpeed_degps} deg/s needed` : null,
-    `η ${spec.efficiency}`,
-  ].filter(Boolean).join(' · ');
-
+  const works = check?.status === 'ok' && !same; // another ratio than the recommended one, and right for this motor too
+  const pins = eff.outerPin.construction === 'integral' ? 'ring teeth' : 'outer pins'; // a machined ring has no pins
   // K1 = e·Zp / Rp: the button rescales e so K1 stays where it is (D and everything else stay put)
   const resc = recZp != null ? rescaleEForZp(eff, recZp) : null;
   const eText = (x: number) => u.fu('length', x, { dp: 3 });
-  const eChange = resc && !resc.unchanged ? `e ${eText(eff.e)} → ${eText(resc.e)} to keep K1 ${fixed(resc.k1After, 3)}` : null;
+  const eChange = resc && !resc.unchanged ? `eccentricity from ${eText(eff.e)} to ${eText(resc.e)}, which keeps K1 at ${fixed(resc.k1After, 3)}` : null;
 
   const apply = () => {
     if (recZp == null) return;
     const r = rescaleEForZp(eff, recZp);
-    const what = r && !r.unchanged
-      ? `Zp ${eff.Zp} → ${recZp} (${recZp - 1}:1) and e ${eText(eff.e)} → ${eText(r.e)}, K1 ${fixed(r.k1Before, 3)} → ${fixed(r.k1After, 3)}`
-      : `Zp ${eff.Zp} → ${recZp} (${recZp - 1}:1)`;
     applyGearboxChange(slot, (g) => ({ ...g, Zp: recZp, ...(r && !r.unchanged ? { e: r.e } : {}) }),
-      u.text(`${slotLabel(state.arm, slot)}: ${what}. D and everything else are unchanged; the checks recompute.`));
+      `${slotLabel(state.arm, slot)}: the gear ratio is now ${recZp - 1}:1${curRatio != null ? ` instead of ${curRatio}:1` : ''}, with ${recZp} ${pins}${r && !r.unchanged ? ` and an eccentricity of ${eText(r.e)}` : ''}. The rest is unchanged.`);
   };
 
-  // the motor is too weak for this ratio: the fix engine's "use the recommended ratio" fix highlights the button
-  const zpFix = fx.report?.fixes.find((f) => f.field === 'Zp') ?? null;
+  // what the recommended ratio does to this gearbox: the same numbers its checks would show
+  const next = recZp != null && !same ? modelFor({ ...eff, Zp: recZp, ...(resc && !resc.unchanged ? { e: resc.e } : {}) }).result : null;
+  const overloads = next != null && !(next.valid && next.maxUtilization <= 1);
+  // the fix engine goes past the recommended ratio when that gives the motor a margin
+  const margin = ratioFix && ratioFix.toValue !== recZp && ratioFix.newMaxUtil <= 1 ? ratioFix : null;
+  const redesign = overloads && !works; // the ratio has to change, and the recommended one is too much for this gearbox
 
   const designHere = () => {
     if (recZp == null) return;
@@ -75,65 +62,109 @@ export function MotorCard({ slot, eff, inline }: { slot: Slot; eff: GearboxInput
     runAdvisor(slot, lockZp);
   };
 
-  const rows = [] as { label: string; value: React.ReactNode; note?: React.ReactNode; flag?: 'ok' | 'marginal' | 'fail' | 'neutral' }[];
+  const rows = [] as { label: string; value: React.ReactNode; note?: string; explain?: string; flag?: 'ok' | 'marginal' | 'fail' | 'neutral' }[];
   if (rec && rec.ratioMin != null) {
+    const min = `${fixed(rec.ratioMin, 1)}:1`, by = rec.minSetBy === 'continuous' ? 'continuous torque' : 'peak torque';
+    const max = rec.ratioMax != null ? `${fixed(rec.ratioMax, 1)}:1` : null;
     rows.push({
       label: 'Ratio the motor needs',
-      value: `≥ ${fixed(rec.ratioMin, 1)}:1${rec.ratioMax != null ? `, ≤ ${fixed(rec.ratioMax, 1)}:1` : ''}`,
-      note: rec.minSetBy === 'continuous' ? 'set by the continuous rating' : 'set by the peak torque' + (rec.ratioMax != null ? '; the top by speed' : ''),
+      value: max == null ? `${min} or more` : rec.ratioMax! >= rec.ratioMin ? `${min} to ${max}` : `${min} or more, ${max} at most`,
+      note: max == null ? `set by the ${by}` : `the least is set by the ${by}, the most by the speed`,
     });
   }
   if (rec && rec.outputPeak_Nm != null) {
     rows.push({
-      label: `Capacity at ${rec.ratio}:1 (recommended)`,
+      label: `Torque at ${rec.ratio}:1${same ? '' : ' (recommended)'}`,
       value: `${T(rec.outputPeak_Nm)} peak`,
-      note: [rec.marginPeak != null ? `${fixed(rec.marginPeak, 2)}× T_des` : null, rec.outputCont_Nm != null ? `${T(rec.outputCont_Nm)} continuous${rec.marginCont != null ? `, ${fixed(rec.marginCont, 2)}× T_req` : ''}` : null].filter(Boolean).join(' · '),
+      note: [rec.marginPeak != null ? `${fixed(rec.marginPeak, 2)} × the design torque` : null, rec.outputCont_Nm != null ? `${T(rec.outputCont_Nm)} continuous${rec.marginCont != null ? `, ${fixed(rec.marginCont, 2)} × the working torque` : ''}` : null].filter(Boolean).join('; '),
     });
   }
-  if (check && check.ratio != null && (check.status === 'ok' || check.status === 'short')) {
+  // at the recommended ratio the row above already says it
+  if (check && check.ratio != null && (check.status === 'short' || (check.status === 'ok' && !same))) {
+    // each problem is told in the row it belongs to: the torque here, the speed below
+    const weak = check.peakOk === false || check.contOk === false;
     rows.push({
-      label: `Capacity at ${check.ratio}:1 (current)`,
+      label: `Torque at ${check.ratio}:1 (now)`,
       value: `${T(check.outputPeak_Nm)} peak`,
-      flag: check.status === 'short' ? 'fail' : undefined,
-      note: check.status === 'short' ? check.problems.join(' ') : check.peakUtil != null ? `T_des is ${Math.round(check.peakUtil * 100)}% of it` : '',
+      flag: weak ? 'fail' : undefined,
+      ...(weak
+        ? { explain: check.problems.filter((p) => !isSpeedProblem(p)).join(' ') }
+        : { note: check.peakUtil != null ? `the design torque is ${Math.round(check.peakUtil * 100)}% of it` : undefined }),
     });
   }
   const spd = rec?.outputSpeed_degps ?? null;
   if (rec && spd != null) {
-    rows.push({ label: 'Joint speed at full motor speed', value: `${fixed(spd, 0)} deg/s`, note: `${fixed(rec.outputSpeed_rpm ?? 0, 1)} rpm at the recommended ratio` });
+    rows.push({ label: `Joint speed at ${rec.ratio}:1${same ? '' : ' (recommended)'}`, value: `${fixed(spd, 0)} deg/s`, note: `${fixed(rec.outputSpeed_rpm ?? 0, 1)} rpm, with the motor at full speed` });
+  }
+  if (check?.speedOk === false && check.outputSpeed_degps != null) {
+    rows.push({
+      label: `Joint speed at ${check.ratio}:1 (now)`, value: `${fixed(check.outputSpeed_degps, 0)} deg/s`,
+      flag: 'fail', explain: check.problems.filter(isSpeedProblem).join(' '),
+    });
   }
 
   return (
-    <Card
-      title="Motor & ratio"
-      className="motor-card"
-      actions={<span title={chip.title}><StatusChip kind={chip.kind}>{chip.word}</StatusChip></span>}
-    >
+    <div className="motor-card">
       <div className="mr-head">
-        <span className="mr-spec">{u.text(specLine)}</span>
-        {!inline && <Button size="sm" variant="ghost" onClick={() => openSection('motor', slot)}>Edit motor</Button>}
+        <h4 className="subgroup-h">The ratio this joint needs</h4>
+        <span title={u.text(chip.title)}><StatusChip kind={chip.kind}>{plainMotor(chip.word)}</StatusChip></span>
       </div>
 
       {rec && (rec.status === 'incomplete' || rec.status === 'invalid') && (
-        <p className="card-sub">{u.text(rec.reasons[0] ?? 'Enter the motor’s max torque above.')}</p>
+        <p className="section-note">{u.text(rec.reasons[0] ?? 'Enter the motor’s max torque above.')}</p>
       )}
 
       {rec && (rec.status === 'ok' || rec.status === 'warning') && (
-        <div className={`mr-compare${zpFix ? ' has-fix' : ''}`}>
+        <div className="mr-compare">
           <div className="mr-cell">
             <div className="mr-label">Recommended <InfoTip help={HELP.recRatio} label="Recommended ratio" /></div>
             <div className="mr-big" data-testid="rec-ratio">{rec.ratio}:1</div>
-            <div className="mr-sub">Zp {rec.Zp}{rec.status === 'warning' ? ' · see notes below' : ''}</div>
+            <div className="mr-sub">{rec.Zp} {pins}{rec.status === 'warning' ? ', see the notes below' : ''}</div>
           </div>
           <div className="mr-cell">
-            <div className="mr-label">Current gearbox</div>
-            <div className={`mr-big${same ? ' is-same' : ''}`} data-testid="cur-ratio">{curRatio != null ? `${curRatio}:1` : '—'}</div>
-            <div className="mr-sub">Zp {eff.Zp}{same ? ' · matches the recommendation' : ''}</div>
+            <div className="mr-label">Your gearbox now</div>
+            <div className={`mr-big${same || works ? ' is-same' : ''}`} data-testid="cur-ratio">{curRatio != null ? `${curRatio}:1` : '—'}</div>
+            <div className="mr-sub">{eff.Zp} {pins}{same ? ', as recommended' : works ? ', works too' : ''}</div>
           </div>
         </div>
       )}
 
-      {rec && rec.status === 'infeasible' && (
+      {rec && recZp != null && !same && next && (
+        <p className="mr-effect">
+          {works && <>{curRatio}:1 works with this motor, so the ratio can stay. </>}
+          {overloads
+            ? next.valid
+              ? <>This gearbox is too weak for {rec.ratio}:1: it would be at {util(next.maxUtilization)} of its limit. {works ? '' : margin ? `${margin.toValue! - 1}:1 works with it. ` : pending ? 'Looking for a ratio it carries… ' : 'A new design is the better way. '}</>
+              : <>This gearbox cannot be made with {rec.ratio}:1 as it is{works ? '' : ', so it needs a new design'}. </>
+            : works ? <>With {rec.ratio}:1 the joint gets {rec.ratio! < curRatio! ? 'faster' : 'slower'}, and the gearbox is at {util(next.maxUtilization)} of its limit. </>
+              : <>The gearbox is then at {util(next.maxUtilization)} of its limit. </>}
+          {(!overloads || (redesign && next.valid)) && <>Using {rec.ratio}:1 changes the {pins} to {recZp}{eChange ? ` and the ${eChange}` : ''}. The rest stays.</>}
+        </p>
+      )}
+      {rec && recZp != null && (
+        <div className="mr-actions">
+          {!same && !overloads && <OnceButton variant={works ? 'secondary' : 'primary'} onClick={apply}>Use {rec.ratio}:1</OnceButton>}
+          {/* with the recommended ratio the motor or the gearbox often works near its limit: this one leaves them room */}
+          {margin && <OnceButton className="is-fix" variant={redesign ? 'primary' : 'secondary'} onClick={() => applyFix(slot, margin)} title={`${fixCostText(margin, u)} You can undo it.`}>Use {margin.toValue! - 1}:1{redesign ? '' : ' for more margin'}</OnceButton>}
+          <Button variant={redesign && !margin && !pending ? 'primary' : 'secondary'} onClick={designHere} title={`Open the Design Advisor with the ratio locked to ${rec.ratio}:1 and run it`}>
+            Design a gearbox at {rec.ratio}:1
+          </Button>
+          {redesign && next!.valid && <OnceButton variant="secondary" onClick={apply}>Use {rec.ratio}:1 anyway</OnceButton>}
+        </div>
+      )}
+      {resc && resc.clamped && !same && (
+        <p className="rm-note">
+          K1 was {fixed(resc.k1Before, 2)}, outside the usual 0.40 to 0.85, so e is set for K1 {fixed(resc.k1After, 2)}. D is unchanged; run the Design Advisor to size the whole gearbox.
+        </p>
+      )}
+
+      {rec && rec.status === 'infeasible' && rec.infeasibleBy === 'range' && (
+        <Notice kind="warning" title={`This motor needs a ratio of ${fixed(rec.ratioMin, 1)}:1 here`}>
+          <p>The Design Advisor goes up to {ADVISOR_ZP_RANGE.max - 1}:1. Use a stronger motor, or add a belt or gears before the gearbox.</p>
+          {rec.wideZp != null && <p>One {rec.wideZp - 1}:1 stage with {rec.wideZp} {pins} would carry it too. The Design Advisor does not search that far, but you can type it under Gearbox design.</p>}
+        </Notice>
+      )}
+      {rec && rec.status === 'infeasible' && rec.infeasibleBy !== 'range' && (
         <Notice kind="warning" title={rec.headline}>
           <ul className="plain-list">
             {rec.reasons.slice(-2).map((r) => <li key={r}>{u.text(r)}</li>)}
@@ -141,32 +172,13 @@ export function MotorCard({ slot, eff, inline }: { slot: Slot; eff: GearboxInput
         </Notice>
       )}
 
-      {rows.length > 0 && <DataTable columns={1} rows={rows.map((r) => ({ ...r, note: r.note ? u.text(String(r.note)) : undefined }))} />}
+      {rows.length > 0 && <DataTable columns={1} rows={rows.map((r) => ({ ...r, note: r.note && u.text(r.note), explain: r.explain && u.text(r.explain) }))} />}
 
       {check?.overload?.exceeds && (
         <Notice kind="warning" title={<>Motor can overload this gearbox <InfoTip help={HELP.motorOverload} label="Motor overload" /></>}>
           {u.text(check.overload.message)}
-          <span> This does not change the gearbox verdict above.</span>
+          <span> This does not change the gearbox checks.</span>
         </Notice>
-      )}
-
-      {rec && rec.Zp != null && (
-        <div className={`mr-actions${zpFix ? ' has-fix' : ''}`}>
-          <Button variant="primary" disabled={same} onClick={apply} title={same ? 'The gearbox already uses this ratio' : `Set Zp to ${rec.Zp}`}>
-            Use recommended ratio (Zp {rec.Zp})
-          </Button>
-          {zpFix && <FixChip fix={zpFix} onApply={(f) => applyFix(slot, f)} />}
-          <Button variant="secondary" onClick={designHere} title={`Open the Design Advisor with the ratio locked to Zp ${rec.Zp} and run it`}>
-            Design this ratio in the Advisor
-          </Button>
-          {same && <span className="muted small">Already using Zp {rec.Zp}.</span>}
-          {!same && <span className="muted small">{eChange ? `${eChange}. D and the rest stay put.` : 'Only Zp changes; D, e and the rest stay put.'}</span>}
-        </div>
-      )}
-      {resc && resc.clamped && !same && (
-        <p className="rm-note">
-          K1 was {fixed(resc.k1Before, 2)}, outside the usual 0.40 to 0.85, so e is set for K1 {fixed(resc.k1After, 2)}. D is unchanged; run the Design Advisor to size the whole gearbox.
-        </p>
       )}
 
       {rec && rec.reasons.length > 0 && (
@@ -179,6 +191,6 @@ export function MotorCard({ slot, eff, inline }: { slot: Slot; eff: GearboxInput
           </Advanced>
         </div>
       )}
-    </Card>
+    </div>
   );
 }

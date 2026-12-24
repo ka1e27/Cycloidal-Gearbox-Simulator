@@ -11,7 +11,7 @@ const fmtDeg = (x: number) => `${Math.round(x * 10) / 10}°`;
 export function JointSlider({ joint: j, index: i, uid, angle, atStop, onAngle, onLimits, label }: {
   joint: ArmJoint; index: number; uid: string; angle: number; atStop: 'min' | 'max' | null;
   onAngle: (deg: number) => void; onLimits: (l: { min: number; max: number } | undefined) => void;
-  /** Replaces the "J2 shoulder · Pitch" label (e.g. "Pose angle" in the inspector) */
+  /** Replaces the "J2 shoulder pitch" label (e.g. "Pose angle" in the inspector) */
   label?: string;
 }) {
   const id = `${uid}-q-${j.id}`;
@@ -31,6 +31,9 @@ export function JointSlider({ joint: j, index: i, uid, angle, atStop, onAngle, o
     if (validateJointLimits(a, b) === null) onLimits(a === -180 && b === 180 ? undefined : { min: a, max: b });
   };
   const pid = `${id}-lim`;
+  const name = j.name.trim() || MOTION_LABEL[j.motion].toLowerCase();
+  // how it moves, unless its name already says so ("shoulder pitch"), and a servo
+  const more = [name.toLowerCase().includes(j.motion) ? '' : MOTION_LABEL[j.motion].toLowerCase(), j.drive === 'servo' ? 'servo' : ''].filter(Boolean).join(', ');
   return (
     <div className={`pz-slider${atStop ? ' is-stop' : ''}`}>
       <span className="pz-slider-head">
@@ -38,8 +41,8 @@ export function JointSlider({ joint: j, index: i, uid, angle, atStop, onAngle, o
         {label ? <span className="strong">{label}</span> : (
           <>
             <span className="mono strong">J{i + 1}</span>{' '}
-            <span className="pz-slider-name">{j.name.trim() || MOTION_LABEL[j.motion].toLowerCase()}</span>
-            <small className="muted"> · {MOTION_LABEL[j.motion]}{j.drive === 'servo' ? ' · servo' : ''}</small>
+            <span className="pz-slider-name">{name}</span>
+            {more && <small className="muted"> ({more})</small>}
           </>
         )}
       </label>

@@ -297,16 +297,18 @@ describe('screens follow the dynamic joint list', () => {
     const rail = render(s, Rail);
     const rows = railLabels(rail).filter((l) => /^J\d/.test(l));
     expect(rows.map((l) => l.split(',')[0])).toEqual(['J1 base yaw', 'J2 Shoulder', 'J3 Elbow', 'J4 forearm roll', 'J5 wrist pitch', 'J6 Spin']);
-    expect(rows.map((l) => l.split(', ')[2])).toEqual(['Cycloidal', 'Servo', 'Cycloidal', 'Cycloidal', 'Cycloidal', 'Servo']);
+    expect(rows.map((l) => l.split(', ')[1])).toEqual(['base yaw joint', 'pitch joint', 'pitch joint', 'roll joint', 'pitch joint', 'roll joint']);
+    expect(rows.map((l) => l.split(', ')[2])).toEqual(['gearbox', 'servo', 'gearbox', 'gearbox', 'gearbox', 'servo']);
     expect(railLabels(rail)).toContain('Custom gearbox');
     // the inspector of the selected gearbox slot: its name, and the gearbox sections
     const html = render(s, GearboxScreen);
-    expect(html).toMatch(/<span class="insp-jpos mono">J3<\/span><input[^>]*value="Elbow"/);
+    expect(html).toMatch(/<span class="insp-jpos">J3<\/span><input[^>]*value="Elbow"/);
     expect(text(html)).toContain('Gearbox design');
-    // a servo joint shows only Joint & link, Motor & ratio and Loads
+    // a servo joint shows only Joint & link, Servo ratings and Loads
     const servo = { ...s, wb: { ...s.wb, sel: 'J2' } };
     const st = text(render(servo, InspectorOnly));
     expect(st).toContain('Joint & link');
+    expect(st).toContain('Servo ratings');
     expect(st).toContain('Loads');
     expect(st).not.toContain('Gearbox design');
     expect(st).not.toContain('Design Advisor');
@@ -319,19 +321,19 @@ describe('screens follow the dynamic joint list', () => {
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     expect(t).toContain('Shoulder');
     expect(t).toContain('Spin');
-    expect(t.match(/Direct-drive servo, no gearbox check/g)).toHaveLength(2);
-    expect(t).toContain('4 gearboxes, 2 servos');
+    expect(t.match(/Servo, no gearbox to check\. It needs [\d.]+ N·m continuous and [\d.]+ N·m peak/g)).toHaveLength(2);
+    expect(t).toContain('Of 4 gearboxes, 1 is too weak.'); // the answer first: J3 carries more than its preset was made for
   });
 
-  it('Arm & Loads shows DOF, one card per joint, a servo requirement card per servo, and 8 joints disables Add', () => {
+  it('Arm & Loads shows the degrees of freedom, one card per joint, a servo requirement per servo, and 8 joints disables Add', () => {
     const s = sixDof();
     const html = render(s, ArmScreen);
     const t = text(html);
-    expect(t).toContain('DOF 6');
+    expect(t).toMatch(/Joints 6 6 degrees of freedom/);
     expect(html.match(/class="insp-name"/g)).toHaveLength(6); // one joint inspector (name, motion, drive, fields) per joint
-    expect(t).toContain('J2 Shoulder servo requirement');
-    expect(t).toContain('J6 Spin servo requirement');
-    expect(t).not.toContain('J5 wrist pitch servo requirement');
+    // the two servo joints (J2, J6) say what their servo must deliver; the four gearbox joints do not
+    expect(t.match(/A direct-drive servo has no gearbox, so it must deliver these torques itself/g)).toHaveLength(2);
+    expect(t.match(/Peak torque \(T_des\)/g)).toHaveLength(2);
     expect(text(render(defaultSession(), ArmScreen))).toContain('Tool length, joint to tip');
     let full = defaultSession();
     full = edit(full, (a) => addJoint(addJoint(addJoint(a, 'pitch'), 'roll'), 'yaw'));
@@ -368,7 +370,7 @@ describe('screens follow the dynamic joint list', () => {
     for (const Screen of [ArmScreen, GearboxScreen, AdvisorScreen, JointsScreen]) {
       expect(render(s, Screen)).not.toMatch(/NaN|Infinity|undefined|\[object/);
     }
-    expect(text(render(s, JointsScreen))).toContain('No cycloidal joints');
+    expect(text(render(s, JointsScreen))).toContain('No joint has a gearbox');
   });
 });
 

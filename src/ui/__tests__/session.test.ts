@@ -9,6 +9,7 @@ import {
   importSession,
   loadSession,
   normalizeSession,
+  sanitizeDxfOptions,
   saveSession,
   STORAGE_KEY,
 } from '../session';
@@ -34,6 +35,26 @@ describe('session persistence', () => {
     expect(out.session.useArmLoads.J2).toBe(false);
     expect(out.session.selected).toBe('custom');
     expect(out.issues).toEqual([]);
+  });
+
+  it('carries the DXF export settings: exported with the design, given back on import, junk dropped', () => {
+    const s = defaultSession();
+    const stored = { shaftDia: 6, plateOutlineDia: null, housingCentreHole: true, units: 'in', profileClearance: 0.3, junk: 1, pointsPerLobe: 'lots', maxChordError: Infinity };
+    const file = exportSession(s, stored);
+    const parsed = JSON.parse(file);
+    // the unit follows the app and the clearances are gearbox inputs: neither travels as a DXF option
+    expect(parsed.dxfOptions).toEqual({ shaftDia: 6, plateOutlineDia: null, housingCentreHole: true });
+    const out = importSession(file, defaultSession());
+    expect(out.ok && out.dxfOptions).toEqual({ shaftDia: 6, plateOutlineDia: null, housingCentreHole: true });
+    // no stored options: no field, and an older file without one leaves the current settings alone
+    expect(JSON.parse(exportSession(s)).dxfOptions).toBeUndefined();
+    const old = importSession(exportSession(s), defaultSession());
+    expect(old.ok && old.dxfOptions).toBeUndefined();
+    // only own keys, never the prototype's
+    const proto = Object.create({ shaftDia: 9 }) as Record<string, unknown>;
+    expect(sanitizeDxfOptions(proto)).toEqual({});
+    expect(sanitizeDxfOptions(JSON.parse('{"__proto__": {"shaftDia": 9}, "housingHoleCount": 4}'))).toEqual({ housingHoleCount: 4 });
+    for (const bad of [null, 3, 'x', [1, 2]]) expect(sanitizeDxfOptions(bad)).toBeNull();
   });
 
   it('gives friendly errors for bad files and never throws', () => {
@@ -210,7 +231,7 @@ describe('number formatting', () => {
     expect(hours(Infinity)).toBe('> 10⁹ h');
     expect(hours(4632.4)).toBe('4,632 h');
     expect(hours(2.5e6)).toBe('2.5 M h');
-    expect(util(99)).toBe('> 99');
+    expect(util(99)).toBe('> 9900%');
     expect(checkValue('cusp', Infinity, 'mm')).toBe('no convex lobe');
   });
 });
@@ -274,8 +295,8 @@ describe('Design Advisor option ranges are the same when typed, run, saved and i
     expect(validateAdvisorOptions(defaultAdvisorOptions())).toEqual({});
     const typed = { ...defaultAdvisorOptions(), Dmin: 5, Dmax: 500, minPinClearance: 25, altWindowMm: 150 };
     const e = validateAdvisorOptions(typed);
-    expect(e.Dmin).toBe('D min must be between 10 mm and 400 mm');
-    expect(e.Dmax).toBe('D max must be between 10 mm and 400 mm');
+    expect(e.Dmin).toBe('The smallest pin circle must be between 10 mm and 400 mm');
+    expect(e.Dmax).toBe('The largest pin circle must be between 10 mm and 400 mm');
     expect(e.minPinClearance).toMatch(/between 0 mm and 20 mm/);
     expect(e.altWindowMm).toMatch(/between 0 mm and 100 mm/);
     const c = clampAdvisorOptions(typed);

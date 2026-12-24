@@ -52,6 +52,12 @@ export function viewNameOf(c: Camera): ViewName | null {
   return null;
 }
 
+/** Camera part-way from a to b (t 0..1), turning the short way round. */
+export function lerpCamera(a: Camera, b: Camera, t: number): Camera {
+  const d = ((((b.az - a.az + 180) % 360) + 360) % 360) - 180;
+  return { az: a.az + d * t, el: a.el + (b.el - a.el) * t };
+}
+
 export function project(f: Frame, p: V3): P2 {
   return { x: f.ox + f.scale * dot(p, f.b.right), y: f.oy - f.scale * dot(p, f.b.up), depth: dot(p, f.b.toward) };
 }
@@ -79,7 +85,6 @@ export function boxOf(b: Basis, pts: V3[]): Box2 {
   if (!Number.isFinite(x1)) return { x1: -1, x2: 1, y1: -1, y2: 1 };
   return { x1, x2, y1, y2 };
 }
-export const unionBox = (a: Box2, c: Box2): Box2 => ({ x1: Math.min(a.x1, c.x1), x2: Math.max(a.x2, c.x2), y1: Math.min(a.y1, c.y1), y2: Math.max(a.y2, c.y2) });
 
 /** Frame that fits a camera-space box into a W x H canvas with padding. */
 export function frameFromBox(b: Basis, bx: Box2, W: number, H: number, pad: number): Frame {
@@ -93,6 +98,31 @@ export function frameFromBox(b: Basis, bx: Box2, W: number, H: number, pad: numb
 /** Fit points into a W x H box with padding. */
 export function fitFrame(b: Basis, pts: V3[], W: number, H: number, pad: number): Frame {
   return frameFromBox(b, boxOf(b, pts), W, H, pad);
+}
+
+/** Frame part-way from a to c (t 0..1), with the basis of c. */
+export const lerpFrame = (a: Frame, c: Frame, t: number): Frame => ({
+  b: c.b, scale: a.scale + (c.scale - a.scale) * t, ox: a.ox + (c.ox - a.ox) * t, oy: a.oy + (c.oy - a.oy) * t,
+});
+/**
+ * A frame shrunk about the screen position of a fixed point, just enough that every point lies in the screen area (never
+ * enlarged, and not below `min` of its size). The fixed point keeps its place: a joint that is being turned stays where
+ * it was pressed, however far the arm swings out.
+ */
+export function fitAbout(f: Frame, fixed: V3, pts: V3[], area: Box2, min = 0.35): Frame {
+  const c = project(f, fixed);
+  let s = 1;
+  const limit = (d: number, room: number) => { if (d > 1e-9 && room > 0) s = Math.min(s, room / d); };
+  for (const p of pts) {
+    const q = project(f, p);
+    if (!Number.isFinite(q.x) || !Number.isFinite(q.y)) continue;
+    limit(q.x - c.x, area.x2 - c.x);
+    limit(c.x - q.x, c.x - area.x1);
+    limit(q.y - c.y, area.y2 - c.y);
+    limit(c.y - q.y, c.y - area.y1);
+  }
+  s = Math.max(min, s);
+  return { b: f.b, scale: f.scale * s, ox: c.x + s * (f.ox - c.x), oy: c.y + s * (f.oy - c.y) };
 }
 
 /** A stable unit vector perpendicular to a unit axis. */
@@ -140,6 +170,31 @@ export function cylinder(f: Frame, c: V3, a: V3, rPx: number, hPx: number): Cyl 
   };
 }
 
+/**
+ * A convex prism: an outline (points along e1 and e2, counter-clockwise seen from e1 x e2) through c, extruded by h to both
+ * sides. Every face with its outward unit normal; a viewer sees the ones whose normal points toward it.
+ */
+export function prism(c: V3, e1: V3, e2: V3, outline: [number, number][], h: number): { n: V3; pts: V3[] }[] {
+  const a = unit(cross(e1, e2));
+  const at = (q: [number, number], s: number): V3 => add(c, add(add(scl(e1, q[0]), scl(e2, q[1])), scl(a, s * h)));
+  const faces: { n: V3; pts: V3[] }[] = [
+    { n: a, pts: outline.map((q) => at(q, 1)) },
+    { n: scl(a, -1), pts: outline.map((q) => at(q, -1)).reverse() },
+  ];
+  outline.forEach((q, i) => {
+    const r = outline[(i + 1) % outline.length];
+    faces.push({ n: unit(add(scl(e1, r[1] - q[1]), scl(e2, q[0] - r[0]))), pts: [at(q, -1), at(r, -1), at(r, 1), at(q, 1)] });
+  });
+  return faces;
+}
+
+/** Distance from the centre of a cylinder (axis a, radius r, half length h) to its surface along the unit direction d. */
+export function cylinderExit(a: V3, r: number, h: number, d: V3): number {
+  const along = Math.abs(dot(a, d));
+  const across = len(sub(d, scl(a, dot(a, d))));
+  return Math.min(along > 1e-9 ? h / along : Infinity, across > 1e-9 ? r / across : Infinity);
+}
+
 /** Change of the rotation angle (rad) about axis a through c when the pointer moves, plane method. Null if degenerate. */
 export function planeAngle(f: Frame, c: V3, a: V3, x: number, y: number): { phi: number; radiusPx: number } | null {
   const ta = dot(f.b.toward, a);
@@ -176,6 +231,12 @@ export function applyZoomPan(f: Frame, z: ZoomPan, W: number, H: number): Frame 
   const cx = W / 2;
   const cy = H / 2;
   return { b: f.b, scale: f.scale * z.zoom, ox: cx + z.zoom * (f.ox - cx) + z.px, oy: cy + z.zoom * (f.oy - cy) + z.py };
+}
+
+/** The zoom and pan that show `view` when the fitted frame is `base` (the inverse of applyZoomPan). */
+export function zoomPanFor(view: Frame, base: Frame, W: number, H: number): ZoomPan {
+  const zoom = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, view.scale / base.scale));
+  return { zoom, px: view.ox - W / 2 - zoom * (base.ox - W / 2), py: view.oy - H / 2 - zoom * (base.oy - H / 2) };
 }
 
 /** Zoom by factor k about the screen point (x, y), keeping that point fixed. The zoom is clamped to ZOOM_MIN..ZOOM_MAX. */

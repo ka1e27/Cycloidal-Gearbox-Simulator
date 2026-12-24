@@ -2,6 +2,7 @@
 // this one, because a lazy body only renders its skeleton until its chunk arrives.
 import type { ComponentType } from 'react';
 import { withTolerance } from '../../calc';
+import { OldTorqueNote } from '../components/ArmProblem';
 import { ExportDxfPanel } from '../components/ExportDxfPanel';
 import { slotShort } from '../session';
 import { useStore } from '../store';
@@ -11,10 +12,15 @@ import { JointsSummary } from '../screens/JointsScreen';
 import { DiscAndCharts, DiscPreview } from './DiscViews';
 import { LIGHT_BODIES, type SectionBodies, type SectionCtx } from './sections';
 
-function DiscBody({ sm }: SectionCtx) {
+function DiscBody({ slot, sm }: SectionCtx) {
   const { setStage } = useStore();
-  if (!sm) return null;
-  return <DiscPreview model={sm.model} onOpenStage={() => setStage('disc')} />;
+  if (!slot || !sm) return null;
+  return (
+    <>
+      <OldTorqueNote slot={slot} />
+      <DiscPreview model={sm.model} onOpenStage={() => setStage('disc')} />
+    </>
+  );
 }
 function SolverBody({ slot, sm }: SectionCtx) {
   if (!slot || !sm) return null;

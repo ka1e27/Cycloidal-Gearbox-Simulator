@@ -1,7 +1,6 @@
-import { useId, useRef, useState, type ButtonHTMLAttributes, type KeyboardEvent, type ReactNode } from 'react';
+import { useId, useRef, useState, type ButtonHTMLAttributes, type KeyboardEvent, type ReactNode, type Ref } from 'react';
 import type { HelpEntry } from '../help';
 import { useU } from '../store';
-import { useWidth } from '../viz/useWidth';
 import { Icon, type IconName } from './Icon';
 import { InfoTip } from './InfoTip';
 
@@ -20,6 +19,7 @@ export function Button({
   children,
   ...rest
 }: ButtonHTMLAttributes<HTMLButtonElement> & {
+  ref?: Ref<HTMLButtonElement>;
   variant?: 'primary' | 'secondary' | 'ghost' | 'danger';
   size?: 'sm' | 'md';
   icon?: IconName;
@@ -72,28 +72,42 @@ export function Card({
 // Collapsible input sections
 // ---------------------------------------------------------------------------
 
+/** What the user opened or closed, by group: the same group stays that way when they pick another joint. */
+const remembered = new Map<string, boolean>();
+function useFold(key: string | undefined, initial: boolean): [boolean, () => void] {
+  const [open, setOpen] = useState(() => (key ? remembered.get(key) : undefined) ?? initial);
+  return [open, () => {
+    if (key) remembered.set(key, !open);
+    setOpen(!open);
+  }];
+}
+
 export function Section({
   title,
   summary,
   defaultOpen = true,
+  remember,
   children,
   help,
   badge,
 }: {
   title: string;
+  /** One line that says what is inside, shown on the header */
   summary?: ReactNode;
   defaultOpen?: boolean;
+  /** Name of the group, to keep it open or closed across joints */
+  remember?: string;
   children: ReactNode;
   help?: HelpEntry;
   /** Small marker next to the title (e.g. the fix count), shown open or closed */
   badge?: ReactNode;
 }) {
-  const [open, setOpen] = useState(defaultOpen);
+  const [open, toggle] = useFold(remember, defaultOpen);
   const id = useId();
   return (
     <section className={`section${open ? ' is-open' : ''}`}>
       <h3 className="section-h">
-        <button type="button" className="section-toggle" aria-expanded={open} aria-controls={id} onClick={() => setOpen((o) => !o)}>
+        <button type="button" className="section-toggle" aria-expanded={open} aria-controls={id} onClick={toggle}>
           <span className="section-title">{title}</span>
           {badge}
           {summary && <span className="section-summary">{summary}</span>}
@@ -109,16 +123,18 @@ export function Section({
 }
 
 /** Secondary, collapsed-by-default group inside a section. */
-export function Advanced({ children, label = 'Advanced', defaultOpen = false, badge }: {
+export function Advanced({ children, label = 'Advanced', defaultOpen = false, remember, badge }: {
   children: ReactNode; label?: string; defaultOpen?: boolean;
+  /** Name of the group, to keep it open or closed across joints */
+  remember?: string;
   /** Marker on the header (e.g. "fix inside"), so a collapsed group still shows what it holds */
   badge?: ReactNode;
 }) {
-  const [open, setOpen] = useState(defaultOpen);
+  const [open, toggle] = useFold(remember, defaultOpen);
   const id = useId();
   return (
     <div className={`adv${open ? ' is-open' : ''}`}>
-      <button type="button" className="adv-toggle" aria-expanded={open} aria-controls={id} onClick={() => setOpen((o) => !o)}>
+      <button type="button" className="adv-toggle" aria-expanded={open} aria-controls={id} onClick={toggle}>
         <Icon name="chevron" size={12} className="adv-chevron" />
         {label}
         {badge}
@@ -193,7 +209,8 @@ export function verdictKind(v: string): StatusKind {
   return v === 'pass' || v === 'ok' ? 'ok' : v === 'marginal' ? 'marginal' : v === 'fail' ? 'fail' : 'neutral';
 }
 
-export const STATUS_WORD: Record<StatusKind, string> = { ok: 'PASS', marginal: 'MARGINAL', fail: 'FAIL', neutral: 'N/A' };
+/** The three results of a check, in the words the whole app uses. */
+export const STATUS_WORD: Record<StatusKind, string> = { ok: 'OK', marginal: 'Near limit', fail: 'Fails', neutral: 'N/A' };
 
 export function StatusChip({ kind, children }: { kind: StatusKind; children: ReactNode; size?: 'sm' | 'md' }) {
   return (
@@ -380,7 +397,7 @@ export function Switch({
 // Notices, data tables, empty states
 // ---------------------------------------------------------------------------
 
-const NOTICE_WORD = { info: 'NOTE', warning: 'WARNING', error: 'ERROR', success: 'DONE' } as const;
+const NOTICE_WORD = { info: 'Note', warning: 'Warning', error: 'Error', success: 'Done' } as const;
 
 export function Notice({
   kind = 'info',
@@ -394,7 +411,7 @@ export function Notice({
   actions?: ReactNode;
 }) {
   return (
-    <div className={`notice notice-${kind}`} role={kind === 'error' ? 'alert' : undefined}>
+    <div className={`notice notice-${kind}${title ? ' has-title' : ''}`} role={kind === 'error' ? 'alert' : undefined}>
       <span className="notice-tag">{NOTICE_WORD[kind]}</span>
       <div className="notice-body">
         {title && <strong className="notice-title">{title}</strong>}
@@ -405,17 +422,21 @@ export function Notice({
   );
 }
 
-/** Two-column spec table: label | value unit. */
-export function DataTable({ rows, columns = 2 }: { rows: { label: string; value: ReactNode; note?: ReactNode; flag?: StatusKind }[]; columns?: 1 | 2 }) {
+/** Two-column spec table: label | value unit. A `note` sits under the value, a longer `explain` under the whole row. */
+export function DataTable({ rows, columns = 2 }: {
+  /** `main`: a result among its parts, in stronger type. `text`: the value is words, not a number */
+  rows: { label: string; value: ReactNode; note?: ReactNode; explain?: ReactNode; flag?: StatusKind; main?: boolean; text?: boolean }[]; columns?: 1 | 2;
+}) {
   return (
     <dl className={`dtable dtable-${columns}`}>
       {rows.map((r) => (
-        <div className="dtable-row" key={r.label}>
+        <div className={`dtable-row${r.explain ? ' has-explain' : ''}${r.main ? ' is-main' : ''}${r.text ? ' is-text' : ''}`} key={r.label}>
           <dt>{r.label}</dt>
           <dd>
             <span className={r.flag && r.flag !== 'ok' && r.flag !== 'neutral' ? `flag-${r.flag}` : undefined}>{r.value}</span>
             {r.note && <small>{r.note}</small>}
           </dd>
+          {r.explain && <dd className="dtable-explain">{r.explain}</dd>}
         </div>
       ))}
     </dl>
@@ -438,22 +459,4 @@ export function ProgressBar({ fraction, label }: { fraction: number; label: stri
       <div className="progress-fill" style={{ width: `${pct}%` }} />
     </div>
   );
-}
-
-// ---------------------------------------------------------------------------
-// Table that turns into stacked rows when its container is narrower than `threshold` px
-// ---------------------------------------------------------------------------
-
-export function ResponsiveTable({ threshold, className, children }: { threshold: number; className?: string; children: ReactNode }) {
-  const [ref, w] = useWidth<HTMLDivElement>(1000);
-  return (
-    <div className="table-wrap" ref={ref}>
-      <table className={`rtable${w < threshold ? ' is-cards' : ''}${className ? ` ${className}` : ''}`}>{children}</table>
-    </div>
-  );
-}
-
-/** Unit text that only shows when a table is stacked (the column headers carry units otherwise). */
-export function Cu({ children }: { children: ReactNode }) {
-  return <span className="cu">{' '}{children}</span>;
 }

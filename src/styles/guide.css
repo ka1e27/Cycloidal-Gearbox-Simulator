@@ -1,0 +1,91 @@
+/* First visit: the four-step start guide under the header, and the Help dialog that brings it back. */
+
+/* ---------------------------------------------------------------- start guide (one row) */
+.guide {
+  flex: none; display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 4px 8px 4px 16px;
+  border-bottom: 1px solid var(--rule); background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+}
+.guide-lead { flex: none; font-size: 13.5px; font-weight: 600; }
+.guide-steps { flex: 1; min-width: 0; list-style: none; margin: 0; padding: 0; display: flex; align-items: center; }
+.guide-steps li { display: flex; align-items: center; min-width: 0; }
+/* a thin line joins the steps: they are done in this order */
+.guide-steps li + li::before { content: ''; flex: none; width: 20px; height: 1px; margin: 0 2px; background: var(--field-border); }
+.guide-step {
+  display: inline-flex; align-items: center; gap: 8px; min-height: 34px; padding: 0 10px 0 6px; border: 1px solid transparent;
+  border-radius: 17px; background: none; color: var(--ink); font-size: 13.5px; white-space: nowrap;
+}
+.guide-step:hover { background: var(--surface); border-color: var(--field-border); }
+.guide-num {
+  flex: none; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; border: 1px solid var(--ink-2);
+  font-size: 12px; font-weight: 600; line-height: 1; color: var(--ink);
+}
+.guide-step.is-next { background: var(--surface); border-color: var(--accent-ink); font-weight: 600; }
+.guide-step.is-next .guide-num { background: var(--accent-ink); border-color: var(--accent-ink); color: var(--on-accent); }
+.guide-step.is-done { color: var(--ink-2); }
+.guide-step.is-done .guide-num { border-color: var(--ok-ink); color: var(--ok-ink); }
+.guide-short { display: none; }
+.guide .guide-close { flex: none; }
+@media (max-width: 900px) {
+  .guide { gap: 4px; padding: 4px 4px 4px 8px; }
+  .guide-lead { display: none; }
+  .guide-steps { justify-content: space-between; }
+  .guide-steps li + li::before { display: none; }
+}
+@media (max-width: 640px) {
+  .guide-full { display: none; }
+  .guide-short { display: inline; }
+  .guide-step { gap: 6px; padding: 0 9px 0 5px; }
+}
+
+/* ---------------------------------------------------------------- help dialog */
+.dialog.help-dlg { width: min(860px, calc(100vw - 24px)); }
+.help-dlg .assumptions-dlg-head { z-index: 1; padding: 12px 12px 12px 24px; }
+.help-dlg .dialog-title { font-size: 18px; }
+.help-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 28px; padding: 20px 24px 24px; font-size: 14px; line-height: 1.5; }
+.help-body section { min-width: 0; }
+.help-body h3 { margin: 0 0 10px; font-size: 15px; font-weight: 600; }
+.help-intro { margin: 0; max-width: 68ch; font-size: 15px; }
+.help-steps { margin: 0 0 12px; padding: 0 0 0 20px; display: grid; gap: 6px; max-width: 72ch; }
+.help-steps li { padding-left: 4px; }
+.help-steps li::marker { font-weight: 600; }
+.help-words { margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 32px; }
+.help-words dt { font-weight: 600; display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.help-words dd, .help-pairs dd { margin: 0; color: var(--ink-2); }
+.help-cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 28px 32px; }
+.help-pairs { margin: 0; display: grid; gap: 7px; }
+.help-pairs dt { font-weight: 500; }
+.help-pairs > div { display: grid; grid-template-columns: minmax(0, 11em) minmax(0, 1fr); gap: 10px; align-items: baseline; }
+.help-pairs kbd { padding: 1px 6px; border: 1px solid var(--field-border); border-radius: var(--radius); background: var(--sunken); font-family: var(--font-mono); font-size: 12px; white-space: nowrap; }
+.help-foot { margin: 0; padding-top: 14px; border-top: 1px solid var(--rule); color: var(--ink-2); }
+.info-dot {
+  display: inline-grid; place-items: center; width: 16px; height: 16px; border: 1px solid var(--field-border); border-radius: 50%;
+  font-size: 11px; font-weight: 600; line-height: 1; color: var(--ink-2); vertical-align: -2px;
+}
+
+/* the gearbox you can turn by hand */
+.hw { display: grid; grid-template-columns: minmax(220px, 300px) minmax(0, 1fr); gap: 20px 28px; align-items: start; }
+.hw-fig { margin: 0; display: grid; gap: 10px; }
+.hw-fig svg { width: 100%; height: auto; display: block; }
+.hw-cam { fill: color-mix(in srgb, var(--accent) 20%, var(--surface)); stroke: var(--accent-ink); stroke-width: 1.4px; }
+.hw-shaft { fill: var(--surface); stroke: var(--ink); stroke-width: 1.2px; }
+.hw-mark { fill: var(--ink); }
+.hw-num circle { fill: var(--accent-ink); }
+.hw-num text { fill: var(--on-accent); font-weight: 700; }
+.hw-turn { display: grid; gap: 4px; font-size: 13px; }
+.hw-turn > span:first-child { font-weight: 600; }
+.hw-turn input { width: 100%; accent-color: var(--accent); }
+.hw-read { color: var(--ink-2); }
+.hw-read b { color: var(--ink); font-weight: 600; }
+/* the numbers match the ones in the figure */
+.hw-list { margin: 0; padding: 0; list-style: none; counter-reset: hw; display: grid; gap: 12px; }
+.hw-list li { counter-increment: hw; display: block; position: relative; padding-left: 32px; }
+.hw-list li::before {
+  content: counter(hw); position: absolute; left: 0; top: 0; display: grid; place-items: center; width: 21px; height: 21px;
+  border-radius: 50%; background: var(--accent-ink); color: var(--on-accent); font-size: 12px; font-weight: 700; line-height: 1;
+}
+@media (max-width: 700px) {
+  .help-dlg .assumptions-dlg-head { padding: 10px 8px 10px 16px; }
+  .help-body { padding: 16px; gap: 24px; }
+  .hw, .help-words, .help-cols { grid-template-columns: minmax(0, 1fr); }
+  .hw-fig { max-width: 300px; width: 100%; margin: 0 auto; }
+}

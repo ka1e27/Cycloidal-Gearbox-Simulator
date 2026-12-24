@@ -19,6 +19,7 @@ import {
   type OuterPinFamily,
   type OuterPinLock,
 } from '../calc';
+import { fieldError, plainError } from './plainError';
 
 export type LockVarKey = AdvisorLockKey;
 export const LOCK_VAR_KEYS: readonly LockVarKey[] = ADVISOR_LOCK_KEYS;
@@ -242,10 +243,15 @@ export function lockRowError(key: LockVarKey | 'maxHousingOD', s: AdvisorLockSta
     case 'maxHousingOD': one.maxHousingOD = r.maxHousingOD; break;
   }
   const errs = validateAdvisorLocks(g, one);
-  if (errs.length) return errs[0].replace(/^Locked /, '').replace(/^./, (c) => c.toUpperCase());
+  if (errs.length) {
+    // a row with several fields says which one is wrong; a row with one field does not repeat its name
+    const several = key === 'outerPin' || key === 'innerPin' || key === 'bearing';
+    return several ? plainError(errs[0]).replace(/^Your own value for the /, 'The ') : fieldError(errs[0]);
+  }
   if (key === 'e' && s.on.D) {
-    const K1 = (r.e * (s.on.Zp && mode !== 'motor' ? r.Zp : g.Zp)) / (r.D / 2);
-    if (K1 >= 1) return `K1 = e·Zp / Rp = ${K1.toFixed(2)} must be below 1 with D and e both locked`;
+    const Zp = s.on.Zp && mode !== 'motor' ? r.Zp : g.Zp;
+    const K1 = (r.e * Zp) / (r.D / 2);
+    if (K1 >= 1) return `Too large for your own pin circle: keep it below ${parseFloat((r.D / 2 / Zp).toFixed(3))} mm (K1 is ${K1.toFixed(2)} and must stay below 1)`;
   }
   return null;
 }

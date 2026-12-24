@@ -1,5 +1,6 @@
 // Number formatting for the UI. Non-finite numbers never reach the screen as NaN / Infinity.
 
+import { utilText } from '../calc';
 import type { Quantity, U } from './units';
 
 export const DASH = '—';
@@ -47,11 +48,8 @@ export function hours(h: number | null | undefined): string {
   return `${num(h, 0)} h`;
 }
 
-export function util(u: number | null | undefined): string {
-  if (u == null || !Number.isFinite(u)) return DASH;
-  if (u >= 99) return '> 99';
-  return fixed(u, 2);
-}
+/** Utilization as a percentage of the limit: "95%" (see utilText in the engine). */
+export const util: (u: number | null | undefined) => string = utilText;
 
 const QTY_OF_UNIT: Record<string, Quantity> = { MPa: 'stress', mm: 'length', N: 'force' };
 

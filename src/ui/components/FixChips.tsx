@@ -1,9 +1,12 @@
 // Buttons that apply a fix from the fix engine: the field chip of Gearbox design ("▲ 92 mm fixes it"), the "How to fix"
 // line of a check row, and the small count badges. The side effects show on hover and keyboard focus; a click applies
 // the fix as one undoable step.
-import { useId, useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import type { Fix, FixCheckEntry, FixReport } from '../../calc';
-import { fixCountText, fixResultText } from '../fixes';
+import { fixCountText, fixResultText, fixWord, fixesGearbox, settles } from '../fixes';
+import { util } from '../format';
+import { checkNameOf, fixCosts, fixPhrase } from '../plain';
+import { useFocusAfter } from './refocus';
 import { useStore } from '../store';
 import type { U } from '../units';
 
@@ -19,32 +22,41 @@ export function fixToText(f: Fix, u: U): string {
   return u.text(f.to);
 }
 
-/** What a fix does and costs, in one or two plain sentences. */
-function costText(fix: Fix, u: U): string {
-  const res = fix.passesTarget
-    ? `Every check passes (max ${fix.newMaxUtil.toFixed(2)}).`
-    : `Max utilization ${fix.newMaxUtil.toFixed(2)}${fix.passesLimit ? ' (under 1.00, not green)' : ''}; ${fix.governing.toLowerCase()} still governs.`;
-  const cost = fix.sideEffects.length ? `It costs: ${fix.sideEffects.map((l) => u.text(l)).join('; ')}.` : 'Nothing else changes.';
-  const exact = fix.exactMin != null && fix.field === 'L' ? ` Exact minimum ${u.fu('length', fix.exactMin, { dp: 2, trim: true })}.` : '';
-  return `${fix.label} ${u.text(fix.from)} → ${u.text(fix.to)}. ${res} ${cost}${exact}`;
+/** What a fix does and what else it changes, in a few plain sentences (hover and focus text). */
+export function fixCostText(fix: Fix, u: U): string {
+  const what = fixPhrase(fix);
+  const top = checkNameOf(fix.governingId, fix.governing);
+  const at = `${util(fix.newMaxUtil)} of its limit`;
+  // a change of the geometry cannot help a motor: with the motor on top, tell what it does for the gearbox
+  const res = fix.governingId === 'motor' && fix.field !== 'Zp' ? `The gearbox is then at ${util(fix.gearboxUtil)} of its limit. The motor stays as it is.`
+    : fix.passesTarget ? `Every check then passes. The highest is ${top}, at ${at}.`
+      : `The highest is then ${top}, at ${at}${fix.passesLimit ? ', so it holds without margin' : ', still too much'}.`;
+  const exact = fix.exactMin != null && fix.field === 'L' ? ` The thinnest that works is ${u.fu('length', fix.exactMin, { dp: 2, trim: true })}.` : '';
+  return u.text(`${what.charAt(0).toUpperCase()}${what.slice(1)}. ${res} ${fixCosts(fix)}`) + exact;
 }
 
 /**
  * Chip next to a field in Gearbox design: "▲ 92 mm fixes it" / "▲ 12.7 mm helps (0.96)". What it costs shows under it on
  * hover and keyboard focus (in the flow, so a scrolling column never clips it); a click applies it.
  */
-export function FixChip({ fix, onApply }: { fix: Fix; onApply: (f: Fix) => void }) {
+export function FixChip({ fix, report, onApply }: { fix: Fix; report: FixReport; onApply: (f: Fix) => void }) {
   const { u } = useStore();
   const id = useId();
-  const word = fix.passesTarget ? 'fixes it' : `helps (${fixResultText(fix)})`;
+  // once the value is in, the chip goes away: the focus then moves to the field it belongs to
+  const chip = useRef<HTMLButtonElement>(null);
+  useFocusAfter(chip, (el) => {
+    const field = el.closest('.row');
+    return () => field?.querySelector<HTMLElement>('input, select, [role="radio"][aria-checked="true"]');
+  });
+  // the word says what the colour and the border say: "fixes it" or "helps", with where the highest check ends up
+  const word = fixWord(fix, report);
   return (
     <span className="fix-chip-wrap">
-      <button type="button" className={`fix-chip${fix.passesTarget ? ' is-pass' : ''}`} aria-describedby={id} onClick={() => onApply(fix)}
-        aria-label={`Apply: ${fix.label} to ${fixToText(fix, u)}, ${fix.passesTarget ? 'fixes every check' : `max utilization ${fixResultText(fix)}`}`}>
-        <span className="fix-chip-mark" aria-hidden="true">{fix.passesTarget ? 'FIX' : 'HELPS'}</span>
+      <button ref={chip} type="button" className={`fix-chip${settles(fix, report) ? ' is-pass' : ''}`} aria-describedby={id} onClick={() => onApply(fix)}
+        aria-label={`Apply: ${fix.label} to ${fixToText(fix, u)}, ${word}`}>
         <span>{ARROW[fix.direction]} {fixToText(fix, u)} {word}</span>
       </button>
-      <span className="fix-cost" id={id}>{costText(fix, u)} Click to apply; you can undo it.</span>
+      <span className="fix-cost" id={id}>{fixCostText(fix, u)} Click to apply; you can undo it.</span>
     </span>
   );
 }
@@ -63,26 +75,40 @@ export function FixLine({ entry, report, onApply, max = 3 }: { entry: FixCheckEn
     <div className="fix-line" onMouseLeave={() => setActive(null)}>
       <span className="fix-line-h">How to fix</span>
       {items.map((f, i) => (
-        <button key={`${f.field}-${f.to}`} type="button" className={`fix-btn${f.passesTarget ? ' is-pass' : ''}`} aria-describedby={`${id}-${i}`}
-          onMouseEnter={() => setActive(i)} onFocus={() => setActive(i)} onBlur={() => setActive(null)} onClick={() => onApply(f)}>
-          {u.text(f.short)} <span className="fix-btn-res">({fixResultText(f)})</span>
-          <span className="visually-hidden" id={`${id}-${i}`}>{costText(f, u)}</span>
-        </button>
+        <FixButton key={`${f.field}-${f.to}`} fix={f} costId={`${id}-${i}`} onShow={(on) => setActive(on ? i : null)} onApply={() => onApply(f)} />
       ))}
-      {shown && <span className="fix-line-cost" aria-hidden="true">{costText(shown, u)} Click to apply; you can undo it.</span>}
+      {shown && <span className="fix-line-cost" aria-hidden="true">{fixCostText(shown, u)} Click to apply; you can undo it.</span>}
     </div>
   );
 }
 
-/** Small count badge: "4 fixes". `invite`: the section is closed, so it says to open it. */
-export function FixBadge({ fixes, invite, compact }: { fixes: Fix[]; invite?: boolean; compact?: boolean }) {
-  const text = fixCountText(fixes);
-  if (!text) return null;
-  const pass = fixes.some((f) => f.passesTarget);
+function FixButton({ fix: f, costId, onShow, onApply }: { fix: Fix; costId: string; onShow: (on: boolean) => void; onApply: () => void }) {
+  const { u } = useStore();
+  // it goes away once the check is fine again: the focus then moves to the next button of the line, or to the section
+  const btn = useRef<HTMLButtonElement>(null);
+  useFocusAfter(btn, (el) => {
+    const line = el.closest('.fix-line');
+    const section = el.closest('.insp-sec');
+    return () => (line?.isConnected ? line.querySelector<HTMLElement>('button') : null) ?? section?.querySelector<HTMLElement>('.insp-sec-toggle');
+  });
   return (
-    <span className={`fix-badge${pass ? ' is-pass' : ''}${compact ? ' is-compact' : ''}`}
-      title={invite ? 'Open this section: the fields that can fix the design are highlighted' : 'Fields that can fix the design are highlighted'}>
-      {compact ? (pass ? fixes.filter((f) => f.passesTarget).length : fixes.length) : text}{invite && !compact ? ' · open' : ''}
+    <button ref={btn} type="button" className={`fix-btn${fixesGearbox(f) ? ' is-pass' : ''}`} aria-describedby={costId}
+      onMouseEnter={() => onShow(true)} onFocus={() => onShow(true)} onBlur={() => onShow(false)} onClick={onApply}>
+      {u.text(f.short)} <span className="fix-btn-res">({fixResultText(f)})</span>
+      <span className="visually-hidden" id={costId}>{fixCostText(f, u)}</span>
+    </button>
+  );
+}
+
+/** Small count badge: "4 fixes". `invite`: the section is closed, so its tooltip says to open it. */
+export function FixBadge({ fixes, report, invite }: { fixes: Fix[]; report: FixReport | null; invite?: boolean }) {
+  const text = report && fixCountText(fixes, report);
+  if (!text) return null;
+  const pass = fixes.some((f) => settles(f, report!));
+  const marked = pass ? 'the fields that can fix the design are marked' : 'the marked fields help, but it takes two or more of them';
+  return (
+    <span className={`fix-badge${pass ? ' is-pass' : ''}`} title={invite ? `Open this section: ${marked}` : marked.charAt(0).toUpperCase() + marked.slice(1)}>
+      {text}
     </span>
   );
 }

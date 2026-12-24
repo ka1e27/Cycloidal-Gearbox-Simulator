@@ -2,7 +2,7 @@
 import { createElement, type ComponentType } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it } from 'vitest';
-import { adviseDesign, checkGearbox, presetInputs, PRESETS, JOINT_IDS, type GearboxInputs } from '../../calc';
+import { adviseDesign, checkGearbox, presetInputs, PRESETS, JOINT_IDS, utilText, type GearboxInputs } from '../../calc';
 import {
   defaultLockState, lockAllToInputs, lockErrors, lockRowError, normalizeLockState, resolveLockValues, toEngineLocks, unlockAll,
   bearingFromInputs, innerPinFromInputs, outerPinFromInputs,
@@ -13,6 +13,7 @@ const SLOTS = slotsOf(defaultSession());
 import { StoreProvider } from '../store';
 import { Alternatives, Hero } from '../screens/AdvisorScreen';
 import { AdvisorLocksPanel } from '../screens/AdvisorLocksPanel';
+import { checkTitle } from '../plain';
 import { IMPERIAL, METRIC, type UnitPrefs } from '../units';
 
 const g = globalThis as unknown as { window?: unknown };
@@ -112,13 +113,14 @@ describe('lock state model', () => {
     const inp = PRESETS.J3;
     const s = defaultLockState();
     s.on.D = true; s.values.D = -5;
-    expect(lockRowError('D', s, inp)).toMatch(/^D must be > 0/);
+    expect(lockRowError('D', s, inp)).toBe('Must be more than 0');
     s.on.Zw = true; s.values.Zw = 2;
-    expect(lockRowError('Zw', s, inp)).toMatch(/^Zw must be an integer from 3 to 60/);
+    expect(lockRowError('Zw', s, inp)).toBe('Must be a whole number from 3 to 60');
     s.on.bearing = true; s.values.bearing = { kind: 'custom', OD: 20, C: 0, C0: 100 };
-    expect(lockRowError('bearing', s, inp)).toMatch(/earing C must be > 0/);
+    // a row with several fields names the one that is wrong
+    expect(lockRowError('bearing', s, inp)).toBe('The bearing dynamic rating must be more than 0.');
     s.limitOn = true; s.values.maxHousingOD = 0;
-    expect(lockRowError('maxHousingOD', s, inp)).toMatch(/ousing OD limit must be > 0/);
+    expect(lockRowError('maxHousingOD', s, inp)).toBe('Must be more than 0');
     expect(lockErrors(s, inp).length).toBe(4);
     // a free variable never shows an error, whatever value it remembers
     s.on.D = false;
@@ -126,7 +128,7 @@ describe('lock state model', () => {
     // D and e both locked with K1 >= 1
     const t = defaultLockState();
     t.on.D = true; t.values.D = 20; t.on.e = true; t.values.e = 2;
-    expect(lockRowError('e', t, inp)).toMatch(/K1/);
+    expect(lockRowError('e', t, inp)).toMatch(new RegExp(`keep it below ${(10 / inp.Zp).toFixed(3)} mm \\(K1 is`));
     // resolution of "use the Gearbox value"
     expect(resolveLockValues(defaultLockState(), inp).D).toBe(inp.D);
   });
@@ -237,7 +239,7 @@ describe('Design variables table render', () => {
     expect(t).toContain('Free');
     expect((t.match(/auto/g) ?? []).length).toBe(8);
     expect(t).toContain('1 of 9 locked');
-    expect(t).toContain('Lock all to current Gearbox values');
+    expect(t).toContain('Keep the current gearbox'); // locks every variable to it
     expect(t).toContain('Unlock all');
     expect(html).toContain('value="18"'); // locked ratio shows the current Zp
     expect(t).toContain('= 17:1');
@@ -272,14 +274,14 @@ describe('Design variables table render', () => {
     expect(html).toContain('aria-label="Custom bolt shank diameter"');
     expect(html).toContain('aria-label="Custom bearing OD"');
     expect(html).toContain('value="MyBrg"');
-    expect(t).toContain('Zw must be an integer from 3 to 60');
+    expect(t).toContain('Must be a whole number from 3 to 60');
     expect(t).toContain('Fix the highlighted locked values');
     expect(html).toContain('role="alert"');
     // the run button is disabled while a locked value is invalid
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Run advisor/);
   });
 
-  it('free rows show the advisor\'s choice after a run; the result card marks Locked / Optimized', () => {
+  it('free rows show the advisor\'s choice after a run; the result card marks your own values and lists every check', () => {
     const r = adviseDesign(inp, { locks: { Zp: inp.Zp, discs: 2 } });
     const best = r.best!;
     const html = render(METRIC, (s) => { s.advisorLocks.J2.on.discs = true; s.advisorLocks.J2.values.discs = 2; }, panel(best));
@@ -289,16 +291,25 @@ describe('Design variables table render', () => {
     const hero = text(render(METRIC, () => {}, () => createElement(Hero, {
       d: best, target: 0.85, elapsed: 10, evaluated: 5, joint: 'J2', locked: r.locked, onApply: () => {},
     })));
-    expect(hero).toMatch(/Gear ratio .* Locked/);
-    expect(hero).toMatch(/Discs .* Locked/);
-    expect(hero).toMatch(/Pin circle diameter, D .* Optimized/);
-    expect(hero).toMatch(/Eccentric bearing .* Optimized/);
-    expect(hero).toContain('your value, returned exactly');
+    expect(hero).toMatch(/Gear ratio 17:1 Zp 18 Your value/);
+    expect(hero).toMatch(/Discs 2 \d+ g each Your value/);
+    expect(hero.match(/Your value/g)).toHaveLength(2); // the free ones carry no mark
+    // the use of every check, hardest-working part first
+    expect(hero).toContain('How close every part is to its limit');
+    const list = hero.slice(hero.indexOf('How close every part is to its limit'), hero.indexOf('Check the bearing ratings'));
+    const ranked = [...best.result.checks].sort((a, b) => b.utilization - a.utilization);
+    let at = -1;
+    for (const c of ranked) {
+      const k = list.indexOf(` ${checkTitle(c)} ${utilText(c.utilization)}`, at + 1);
+      expect(k, c.label).toBeGreaterThan(at);
+      at = k;
+    }
     const closestHero = text(render(METRIC, () => {}, () => createElement(Hero, {
       d: best, target: 0.85, elapsed: 10, evaluated: 5, joint: 'J2', locked: r.locked, closest: true, onApply: () => {},
     })));
     expect(closestHero).toContain('Closest design');
-    expect(closestHero).toContain('Apply closest to Gearbox');
+    expect(closestHero).toContain('Apply the closest design');
+    expect(closestHero).toMatch(/not under 85%: the weakest point is ring contact fatigue/);
   });
 });
 
@@ -358,7 +369,7 @@ describe('Apply is only offered for a current result', () => {
     const heroHtml = render(METRIC, () => {}, () => createElement(Hero, {
       d, target: 0.85, elapsed: 1, evaluated: 1, joint: 'J2', onApply: () => {}, applyBlocked: why,
     }));
-    expect(heroHtml).toMatch(/<button[^>]*disabled=""[^>]*>[^<]*(<[^>]+>[^<]*)*Apply to Gearbox/);
+    expect(heroHtml).toMatch(/<button[^>]*disabled=""[^>]*>Apply this design</);
     expect(text(heroHtml)).toContain(why);
     const open = render(METRIC, () => {}, () => createElement(Hero, { d, target: 0.85, elapsed: 1, evaluated: 1, joint: 'J2', onApply: () => {} }));
     expect(open).not.toMatch(/disabled=""[^>]*title="Run the advisor again/);

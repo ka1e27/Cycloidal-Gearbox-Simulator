@@ -417,7 +417,7 @@ describe('use tolerance Kc in the checks', () => {
     expect(rep.maxUtil).toBeCloseTo(checkGearbox({ ...J3, Kc: kc.Kc, KcLife: kc.KcLife }).maxUtilization, 9);
     const f = rep.fixes.find((x) => x.field === 'tolerance');
     expect(f).toBeTruthy();
-    expect(f!.short).toMatch(/Process → /);
+    expect(f!.short).toMatch(/^Process: /);
     expect(f!.patch.tolerance).toBeTruthy();
     expect(f!.patch.Kc).toBeUndefined();
     // without the switch there is no process fix

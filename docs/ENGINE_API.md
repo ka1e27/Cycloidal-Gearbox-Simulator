@@ -470,7 +470,7 @@ New result fields: `locked: AdvisorLockKey[]` (explicit locks plus the ratio whe
 * `relaxHints: RelaxHint[]` = `{ key, name, value, text, design }`: for every lock (and the housing limit) the advisor re-runs the
   search with **only that lock released** (other locks kept, the free variables re-optimized; best-only, half-resolution
   screening). A hint exists only if that run found a design that passes at full resolution; `design` is that design, so the text is
-  a verified statement ("Unlock pin circle D: a 62 mm pin circle passes (housing 76 mm, max utilization 0.84)."). Locks whose release
+  a verified statement ("Unlock pin circle D: a pin circle of 62 mm passes (housing 76 mm, the highest check at 84%)."). Locks whose release
   does not help produce no hint. The ratio re-run (8 values of Zp) is the expensive one: it runs last, and all re-runs share a
   deterministic work cap (150,000 ring evaluations, about 3 s); a re-run that cannot finish inside it is reported in `warnings`
   ("Too large to check quickly, so no hint was computed for: ...") rather than as "no hint".
@@ -510,13 +510,15 @@ check under 1.0, else the smallest one with 75 % of the best improvement ("helps
 | `discMaterial` | library materials with Sy and σf ≥ current and one of them higher; lightest passing first |
 | `innerPinSupport` | cantilever → pinned tie ring → bolted tie ring |
 | `outerPin.boltYield`, `outerPin.material`, `innerPin.material` | only when the governing check is a pin bending or pin contact check: bolt class 10.9 / 12.9; steel bushing / pin materials (plastics too for a plastic disc); a standoff of 1018 / 4140 sets its material and yield |
-| `Zp` | never as a gearbox fix. With a motor whose check is above the target: the recommended ratio (`recommendRatio`), or the smallest higher Zp inside the motor's speed limit and the advisor's Zp range (`ADVISOR_ZP_RANGE`, 12..26, the range the recommendation and "ratio from motor" use) that gets the motor under the target; e rescaled to keep K1 (`rescaleEForZp`, now in `motor.ts`). No fix when the recommendation is infeasible |
+| `Zp` | never as a gearbox fix. With a motor whose check is above the target: the recommended ratio (`recommendRatio`), or the smallest higher Zp inside the motor's speed limit and the advisor's Zp range (`ADVISOR_ZP_RANGE`, 12..26, the range the recommendation and "ratio from motor" use) that gets the motor under the target. For a motor that is too slow (a lower ratio is faster but harder on the gearbox): the recommended ratio, or the lowest above it that the gearbox carries (under the target if there is one, else under 1.0), and none when it would overload the gearbox; e rescaled to keep K1 (`rescaleEForZp`, now in `motor.ts`). No fix when the recommendation is infeasible |
 
-`Fix = { field, label, direction ('up'|'down'|'change'), from, to (display text, mm / N / MPa), fromValue, toValue, short ("▲ D → 92 mm"),
-newMaxUtil, governing, governingId, passesTarget, passesLimit, patch (coupled fields included, never torques), sideEffects
+`Fix = { field, label, direction ('up'|'down'|'change'), from, to (display text, mm / N / MPa), fromValue, toValue, short ("Pin circle 92 mm"),
+newMaxUtil, gearboxUtil (the same without the motor), governing, governingId, passesTarget, passesLimit, patch (coupled fields included, never torques), sideEffects
 ("housing OD 98 → 106 mm", "+42 g disc mass", "K1 0.68 → 0.80", "disc stack 7.35 → 14.2 mm wide"), improves (failing checks it lowers),
 checkUtils, exactMin? (L), cost }`. Ranking: fixes that pass the target first, by cost = relative change + housing OD and stack width
 added (fractions) + half the disc mass added (fraction); then the ones that only help, lowest result first.
+`passesTarget`: the gearbox is at or under the target, and so is the motor for the `Zp` fix. Any other change cannot help the motor, so
+there the motor only has to carry its torque (at or under 1.0): the recommended ratio often leaves it between 0.85 and 1.0.
 `FixReport = { valid, cancelled, errors, target, needed, maxUtil, governing, governingId, motorUtil, fixes, byCheck, evaluated, elapsedMs }`;
 `byCheck` has one entry per check above the target: `{ id, label, utilization, status, fields (every field that lowered it, even
 partly), fixes (indices into fixes, best first) }`. A PASS design returns `needed: false` and no fixes. Typical time 10–50 ms
@@ -593,6 +595,13 @@ Export/localStorage store `arm` as the joint list and key everything per joint b
 (fixed five-joint arm, ids `J1..J5`, gearboxes/locks/toggles keyed `J1..J4`) without loss; unknown keys are dropped; `reconcileSession(session)` makes the per-joint
 parts agree with the arm (new cycloidal joint: gearbox from `closestPresetId` of its arm-model T_req, toggle on, default locks; removed joint: all its state deleted;
 `selected` falls back to the first gearbox joint, or `custom`). `armPose` (`'ready' | 'worst'`) is display-only drawing state and is not exported.
+
+**DXF export settings.** The DXF panel keeps its own options in localStorage (`DXF_OPTIONS_KEY`). Export JSON writes them as
+`dxfOptions` (`exportSession(session, storedDxfOptions())`), reduced by `sanitizeDxfOptions` to the design settings (cam shaft,
+bearing bore, plate outline, centre holes, housing holes, pocket depth, curve resolution) with finite-number, boolean or null
+values; the length unit follows the app and the clearances are gearbox inputs, so neither is written. `importSession` returns them
+as `dxfOptions` and the store writes them with `writeDxfOptions` (a file without the field leaves the current settings); Reset
+clears them. Both fire `DXF_OPTIONS_EVENT`, so a mounted panel reloads.
 
 **Id-keyed maps.** Every per-joint map (gearboxes, locks, toggles, preset base, and the store's solver results, fix and tolerance
 lookups) is read with `ownGet(map, id)` and written with `ownSet`, so an id that is also an `Object.prototype` name (`constructor`,

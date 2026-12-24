@@ -1,13 +1,15 @@
 // Inspector section bodies and their one-line summaries (CLAUDE.md Addition 10). The light sections live in the main
 // chunk; the heavy ones (Disc, Solver, Advisor, DXF) load on demand, with a skeleton while they load.
 import { Component, lazy, type ComponentType, type ReactNode } from 'react';
-import { MOTION_LABEL, analyzeJointMotor, withTolerance, type ArmJoint, type Fix } from '../../calc';
+import { MOTION_LABEL, analyzeJointMotor, validateMotor, withTolerance, type ArmJoint, type Fix } from '../../calc';
 import { useApplyFix, useFixes } from '../fixes';
+import { OldTorqueNote, WaitForArm } from '../components/ArmProblem';
 import { MotorFields } from '../components/MotorFields';
-import { num, util } from '../format';
-import { plainName } from '../plain';
-import { armToggle, gearboxOf, ownGet, slotLabel, slotShort, CUSTOM, type Session, type Slot } from '../session';
+import { util } from '../format';
+import { armToggle, gearboxOf, ownGet, slotLabel, slotShort, waitsForArm, CUSTOM, type Session, type Slot } from '../session';
 import { useStore, type AdvisorRun } from '../store';
+import { shortWord } from '../motorUi';
+import { jointArmError } from '../plainError';
 import type { U } from '../units';
 import { GearboxInputsPanel } from '../screens/GearboxInputsPanel';
 import { CheckCards, IntegralCard, InvalidCard, KeyData, PolymerCard, VerdictBanner } from '../screens/GearboxResults';
@@ -15,6 +17,8 @@ import { MotorCard } from '../screens/MotorCard';
 import { ArmSlopCard, ArmSlopSummary, TolerancePanel, ToleranceSummary } from '../screens/TolerancePanel';
 import type { SlotModel } from '../screens/GearboxScreen';
 import { ArmSettings, JointArmLoads, JointLinkFields, ServoRequirement, TorqueTable } from '../screens/ArmScreen';
+import { gearboxStatus, plainStatus } from './status';
+import { useOpenJoint } from './openJoint';
 import type { SectionId } from './wbState';
 import { solverKey } from './solverKey';
 
@@ -41,32 +45,26 @@ function JointBody({ joint, index }: SectionCtx) {
 }
 
 function MotorBody({ joint, index, slot, sm }: SectionCtx) {
-  const { arm } = useStore();
+  const { state, arm } = useStore();
   if (!joint) return null;
+  const waits = !arm.valid && (!slot || waitsForArm(state, slot, arm));
   return (
     <>
       <MotorFields joint={joint} load={arm.joints[index]} armOk={arm.valid} />
-      {slot && sm && <MotorCard slot={slot} eff={sm.eff} inline />}
+      {waits ? joint.motor && <WaitForArm joint={joint.id}>This shows whether it is strong enough once the torque on the joint is known.</WaitForArm>
+        : slot && sm && <MotorCard slot={slot} eff={sm.eff} />}
     </>
   );
 }
 
 function LoadsBody({ joint, index, slot, sm }: SectionCtx) {
+  const { state } = useStore();
   if (!joint) return null;
-  if (joint.drive === 'servo' || !slot || !sm) {
-    return (
-      <>
-        <ServoRequirement index={index} />
-        <h4 className="subgroup-h">From the arm model</h4>
-        <JointArmLoads index={index} />
-      </>
-    );
-  }
+  if (joint.drive === 'servo' || !slot || !sm) return <ServoRequirement index={index} />;
   return (
     <>
       <GearboxInputsPanel slot={slot} eff={sm.eff} result={sm.model.result} part="loads" />
-      <h4 className="subgroup-h">From the arm model (worst case)</h4>
-      <JointArmLoads index={index} />
+      <JointArmLoads index={index} typed={armToggle(state, slot) === false} />
     </>
   );
 }
@@ -77,9 +75,11 @@ function DesignBody({ slot, sm }: SectionCtx) {
 }
 
 function ChecksBody({ slot, sm }: SectionCtx) {
+  const { state, arm } = useStore();
   const fx = useFixes(slot);
   const apply = useApplyFix();
   if (!sm) return null;
+  if (slot && waitsForArm(state, slot, arm)) return <WaitForArm joint={slot}>The checks show here once the torque on the joint is known.</WaitForArm>;
   const r = sm.model.result;
   const view = { report: fx.report, pending: fx.pending, onApply: slot ? (f: Fix) => apply(slot, f) : undefined };
   return (
@@ -91,8 +91,8 @@ function ChecksBody({ slot, sm }: SectionCtx) {
           {r.derived.integral && <IntegralCard slot={slot} />}
           {!r.derived.integral && sm.eff.outerPin.construction === 'shoulderBolt' && <IntegralCard slot={slot} kind="shoulder" />}
           {!r.derived.integral && sm.eff.outerPin.construction === 'standoff' && <IntegralCard slot={slot} kind="standoff" />}
+          <CheckCards r={r} fixes={view} />
           <KeyData r={r} discs={sm.deferred.discs} />
-          <CheckCards r={r} compact fixes={view} />
         </>
       )}
     </div>
@@ -101,7 +101,12 @@ function ChecksBody({ slot, sm }: SectionCtx) {
 
 function ToleranceBody({ slot, sm, index }: SectionCtx) {
   if (!slot || !sm) return null;
-  return <TolerancePanel slot={slot} eff={sm.eff} result={sm.model.result} index={index} />;
+  return (
+    <>
+      <OldTorqueNote slot={slot} />
+      <TolerancePanel slot={slot} eff={sm.eff} result={sm.model.result} index={index} />
+    </>
+  );
 }
 
 function ArmSlopBody() {
@@ -113,8 +118,8 @@ function ArmSettingsBody() {
 }
 
 function ArmTorquesBody() {
-  const { state, arm, selectItem } = useStore();
-  return <TorqueTable armInputs={state.arm} arm={arm} errors={arm.errors} onSelect={selectItem} />;
+  const { state, arm } = useStore();
+  return <TorqueTable armInputs={state.arm} arm={arm} errors={arm.errors} onSelect={useOpenJoint()} />;
 }
 
 // ---------------------------------------------------------------------------
@@ -122,10 +127,15 @@ function ArmTorquesBody() {
 // ---------------------------------------------------------------------------
 
 const LazyDisc = lazy(() => import('./DiscViews').then((m) => ({
-  default: function DiscBody({ sm }: SectionCtx) {
+  default: function DiscBody({ slot, sm }: SectionCtx) {
     const { setStage, patchWb } = useStore();
-    if (!sm) return null;
-    return <m.DiscPreview model={sm.model} onOpenStage={() => { setStage('disc'); patchWb({ mobile: 'view' }); }} />;
+    if (!slot || !sm) return null;
+    return (
+      <>
+        <OldTorqueNote slot={slot} />
+        <m.DiscPreview model={sm.model} onOpenStage={() => { setStage('disc'); patchWb({ mobile: 'view' }); }} />
+      </>
+    );
   },
 })));
 const LazySolver = lazy(() => import('../screens/SolverPanel').then((m) => ({
@@ -216,44 +226,51 @@ function summaryOf(id: SectionId, c: SectionCtx, x: SummaryInput): ReactNode {
   const { state, arm, u } = x;
   const j = c.joint;
   const T = (v: number) => u.fu('torque', v, { fixed: true });
+  const waits = !arm.valid && !!j && (!c.slot || waitsForArm(state, c.slot, arm));
   switch (id) {
     case 'joint':
       if (!j) return null;
-      return `${u.fu('mass', j.mass_g, { dp: 0, trim: true })} · link ${u.fu('length', j.length_mm, { dp: 0, trim: true })} / ${u.fu('mass', j.linkMass_g, { dp: 0, trim: true })}`;
+      if (jointArmError(arm.errors, c.index)) return 'A value needs fixing';
+      return `${u.fu('mass', j.mass_g, { dp: 0, trim: true })}, ${u.fu('length', j.length_mm, { dp: 0, trim: true })} link`;
     case 'motor': {
       if (!j) return null;
-      if (!j.motor) return j.drive === 'servo' ? 'no servo data' : 'no motor';
+      if (!j.motor) return j.drive === 'servo' ? 'Not entered yet' : 'No motor yet';
       const name = (j.motor.name ?? 'Custom').replace(/ \(typical\)$/, '');
+      if (waits) return name;
+      if (validateMotor(j.motor, j.drive).errors.length) return `${name}, a value needs fixing`;
       if (j.drive === 'servo') {
         const l = arm.joints[c.index];
-        const info = l && arm.valid ? analyzeJointMotor(j, { Treq: l.Treq, Tdes: l.Tdes }, null) : null;
+        const info = l ? analyzeJointMotor(j, { Treq: l.Treq, Tdes: l.Tdes }, null) : null;
         const st = info?.check.status;
-        return `${name} · ${st === 'ok' ? 'servo OK' : st === 'short' ? 'too small' : 'incomplete'}`;
+        return `${name}, ${st === 'ok' ? 'OK' : info && st === 'short' ? shortWord(info.check) : 'incomplete'}`;
       }
       const eff = c.sm?.eff;
       const info = eff ? analyzeJointMotor(j, { Treq: eff.Treq, Tdes: eff.Tdes }, eff.Zp) : null;
       const rec = info?.recommendation;
       const cur = eff && Number.isInteger(eff.Zp) ? `${eff.Zp - 1}:1` : '—';
-      return `${name} · rec ${rec?.ratio != null ? `${rec.ratio}:1` : '—'} · current ${cur}`;
+      if (info?.check.status === 'ok') return `${name}, OK at ${cur}`;
+      if (info?.check.status === 'short') return rec?.ratio != null ? `${name}, needs ${rec.ratio}:1 (now ${cur})` : `${name}, ${shortWord(info.check)}`;
+      // the gearbox has a value to fix, so its ratio is not known
+      if (info?.check.status === 'invalid') return `${name}, not checked yet`;
+      return `${name}, incomplete`;
     }
     case 'loads': {
       if (!j) return null;
-      if (c.sm) return `T_des ${T(c.sm.eff.Tdes)} · ${c.slot && armToggle(state, c.slot) && arm.valid ? 'arm' : 'typed'}`;
+      if (waits) return 'Not known yet';
+      if (c.sm) return `${T(c.sm.eff.Tdes)}${c.slot && armToggle(state, c.slot) ? '' : ', typed by you'}`;
       const l = arm.joints[c.index];
-      return l && arm.valid ? `T_des ${T(l.Tdes)} · servo` : '—';
+      return l ? T(l.Tdes) : '—';
     }
     case 'design': {
       if (!c.slot) return null;
       const g = gearboxOf(state, c.slot);
-      const L = (v: number, dp: number) => u.f('length', v, { dp, trim: true });
-      return `D ${L(g.D, 1)} · e ${L(g.e, 3)} · ${Number.isInteger(g.Zp) ? g.Zp - 1 : '—'}:1 · ${g.discs} disc${g.discs > 1 ? 's' : ''}`;
+      return `${Number.isInteger(g.Zp) ? g.Zp - 1 : '—'}:1, ${u.fu('length', g.D, { dp: 1, trim: true })}, ${g.discs} disc${g.discs > 1 ? 's' : ''}`;
     }
     case 'checks': {
       const r = c.sm?.model.result;
       if (!r) return null;
-      if (r.verdict === 'invalid') return 'INVALID · fix the inputs';
-      const word = r.verdict === 'pass' ? 'PASS' : r.verdict === 'marginal' ? 'MARGINAL' : 'FAIL';
-      return `${word} ${util(r.maxUtilization)}${r.governing ? ` · ${plainName(r.governing)}` : ''}`;
+      if (waits) return 'Not checked yet';
+      return plainStatus(gearboxStatus(r.verdict, r.maxUtilization, null));
     }
     case 'tolerance':
       return c.slot ? <ToleranceSummary slot={c.slot} /> : null;
@@ -263,40 +280,39 @@ function summaryOf(id: SectionId, c: SectionCtx, x: SummaryInput): ReactNode {
       const m = c.sm?.model;
       if (!m || !m.result.valid) return '—';
       const pins = m.pinsAt((x.discDeg * Math.PI) / 180);
-      return `θ ${num(x.discDeg, 0)}° · ${pins ? pins.filter((p) => p.loaded).length : '—'} of ${pins?.length ?? '—'} pins loaded`;
+      return `${pins ? pins.filter((p) => p.loaded).length : '—'} of ${pins?.length ?? '—'} pins loaded`;
     }
     case 'solver': {
       if (!c.slot || !c.sm) return null;
       const memo = ownGet(x.solverMemo, c.slot);
-      if (!memo) return 'not run';
+      if (!memo) return 'Not run yet';
       const r = memo.res;
-      const stale = memo.key !== solverKey(c.sm.eff) ? ' (stale)' : '';
-      if (!r.valid) return 'could not run';
-      if (r.noSolution || r.minD == null) return `no solution${stale}`;
-      return `D ${u.fu('length', r.minD, { dp: 0 })} · K1 ${r.bestK1 != null ? r.bestK1.toFixed(3) : '—'}${stale}`;
+      const stale = memo.key !== solverKey(c.sm.eff) ? ' (out of date)' : '';
+      if (!r.valid) return 'Could not run';
+      if (r.noSolution || r.minD == null) return `No size works${stale}`;
+      return `${u.fu('length', r.minD, { dp: 0 })} pin circle${stale}`;
     }
     case 'advisor': {
       if (!c.slot) return null;
       const run = x.advisorRun;
-      if (run.slot !== c.slot) return 'not run';
-      if (run.status === 'running') return `running ${Math.round((run.progress?.fraction ?? 0) * 100)}%`;
+      if (run.slot !== c.slot) return 'Not run yet';
+      if (run.status === 'running') return `Searching, ${Math.round((run.progress?.fraction ?? 0) * 100)}%`;
       const res = run.result;
-      if (!res) return 'not run';
-      if (!res.valid) return 'could not run';
+      if (!res) return 'Not run yet';
+      if (!res.valid) return 'Could not run';
       const d = res.best ?? res.closest;
-      if (!d) return 'no design';
-      const kind = d.result.verdict === 'pass' ? 'PASS' : d.result.verdict === 'marginal' ? 'MARGINAL' : 'FAIL';
-      return `${u.fu('length', d.housingOD, { dp: 0 })} housing ${kind} ${util(d.maxUtilization)}${res.best ? '' : ' (closest)'}`;
+      if (!d) return 'No design found';
+      return `${res.best ? 'Found' : 'Closest'}: ${u.fu('length', d.housingOD, { dp: 0 })} housing, ${util(d.maxUtilization)}`;
     }
     case 'dxf':
-      return `5 parts + sheet · ${u.prefs.length === 'in' ? 'in' : 'mm'}`;
+      return u.prefs.length === 'in' ? 'In inches' : 'In mm';
     case 'armSettings':
-      return `payload ${u.fu('mass', state.arm.payload_g, { dp: 0, trim: true })} · SF ${state.arm.SF} · DOF ${state.arm.joints.length}`;
+      return `${u.fu('mass', state.arm.payload_g, { dp: 0, trim: true })} payload`;
     case 'armTorques': {
-      if (!arm.valid) return 'arm input error';
+      if (!arm.valid) return 'A value needs fixing';
       let k = -1;
       arm.joints.forEach((l, i) => { if (k < 0 || l.Tdes > arm.joints[k].Tdes) k = i; });
-      return k >= 0 ? `highest T_des J${k + 1} ${T(arm.joints[k].Tdes)}` : '—';
+      return k >= 0 ? `Highest: J${k + 1}, ${T(arm.joints[k].Tdes)}` : '—';
     }
     default:
       return null;

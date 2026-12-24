@@ -86,7 +86,7 @@ describe('integral ring geometry', () => {
   it('a root clearance below 0.1 mm is warned (the disc nearly touches the housing wall); a negative one is an error', () => {
     const rootWarn = (c: number) => checkGearbox(integral(J2, { rootClearance: c })).warnings.filter((w) => w.startsWith('Root clearance'));
     expect(rootWarn(0)).toEqual([
-      'Root clearance 0 mm is below 0.1 mm: the disc\'s farthest reach nearly touches the housing wall, so a small profile or eccentricity error makes it rub. Use at least 0.1 mm (default 0.3 mm).']);
+      'Root clearance 0 mm is below 0.1 mm: the disc’s farthest reach nearly touches the housing wall, so a small profile or eccentricity error makes it rub. Use at least 0.1 mm (default 0.3 mm).']);
     expect(rootWarn(0.05)).toHaveLength(1);
     expect(checkGearbox(integral(J2, { rootClearance: 0 })).valid).toBe(true);
     for (const c of [0.1, 0.3, 0.5]) expect(rootWarn(c), String(c)).toEqual([]);

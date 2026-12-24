@@ -7,14 +7,15 @@ import {
   ARCMIN_PER_RAD, DRILLED_HOLE_PLAY, INTEGRAL_UNUSED_TERMS, PROCESS_PRESETS, REAMED_HOLE_PLAY, armTipLevers, armTipSlop,
   BIND_TARGET_RANGE, effectiveSpec, fitTrialsFor, fittedClearances, matchProcess, processSpec, ringTolOf, shoulderBoltFor, toleranceOf,
   toleranceStacks, validateToleranceSpec, withTolerance,
-  type Fix, type GearboxInputs, type GearboxResult, type ProcessId, type ToleranceSpec, type ToleranceTerm,
+  type ArmInputs, type Fix, type GearboxInputs, type GearboxResult, type ProcessId, type ToleranceResult, type ToleranceSpec, type ToleranceTerm,
 } from '../../calc';
 import { NumberField } from '../components/NumberField';
-import { Advanced, Button, DataTable, FieldRow, Notice, ProgressBar, ResponsiveTable, Segmented, SelectField, Switch } from '../components/primitives';
+import { Advanced, Button, DataTable, FieldRow, Notice, ProgressBar, Segmented, SelectField, StatusChip, Switch } from '../components/primitives';
 import { InfoTip } from '../components/InfoTip';
 import { HELP } from '../help';
 import { DASH, fixed, num } from '../format';
-import { useApplyFix, useFixes, fixResultText } from '../fixes';
+import { plainError } from '../plainError';
+import { fixResultText, fixesGearbox, useApplyFix, useFixes } from '../fixes';
 import { CUSTOM, type Slot } from '../session';
 import { useStore } from '../store';
 import { useAllTolerance, useStandoffPockets, useStatFit, useTolerance, type SlotTolerance } from '../tolerance';
@@ -41,13 +42,13 @@ const z3 = (x: number) => (Math.abs(x) < 5e-4 ? 0 : x).toFixed(3);
 interface FieldDef { k: ToleranceTerm; label: string; symbol?: string; help: keyof typeof HELP; note?: string }
 
 const CLEARANCES: FieldDef[] = [
-  { k: 'profileClearance', label: 'Profile clearance', symbol: 'Δrp', help: 'tolProfileClearance', note: 'Same value the DXF disc is cut with' },
-  { k: 'innerHoleClearance', label: 'Inner hole clearance', symbol: 'Δh', help: 'tolInnerHoleClearance', note: 'Diametral; the DXF inner holes use it' },
+  { k: 'profileClearance', label: 'Profile clearance', symbol: 'Δrp', help: 'tolProfileClearance', note: 'All round the disc. The DXF disc is cut with it' },
+  { k: 'innerHoleClearance', label: 'Inner hole clearance', symbol: 'Δh', help: 'tolInnerHoleClearance', note: 'On the diameter. The DXF holes are cut with it' },
 ];
 const PLAYS: FieldDef[] = [
-  { k: 'bushingPlay', label: 'Bushing play', help: 'tolBushingPlay', note: 'Radial, bushing on its bolt (always adds room); the DXF bushing bore is the shank + twice this' },
-  { k: 'holePlay', label: 'Bolt hole play', help: 'tolHolePlay', note: 'Radial. A clamped bolt can sit anywhere in its hole, so this scatters the pin positions both ways (it can also take room away); the DXF pin hole clearance is twice this' },
-  { k: 'bearingClearance', label: 'Bearing clearance', symbol: 'c_b', help: 'tolBearingClearance', note: 'Radial internal clearance of the eccentric bearing' },
+  { k: 'bushingPlay', label: 'Bushing play', help: 'tolBushingPlay', note: 'Radial. The DXF bushing bore is the shank + twice this' },
+  { k: 'holePlay', label: 'Bolt hole play', help: 'tolHolePlay', note: 'Radial. It scatters the pin positions both ways. The DXF pin hole clearance is twice this' },
+  { k: 'bearingClearance', label: 'Bearing clearance', symbol: 'c_b', help: 'tolBearingClearance', note: 'Radial, inside the eccentric bearing' },
 ];
 const ERRORS: FieldDef[] = [
   { k: 'profileError', label: 'Profile error', symbol: '±', help: 'tolProfileError' },
@@ -134,15 +135,33 @@ export function ToleranceView({ slot, eff, result, index, tol }: {
     : shoulder
     ? `profile error ${mm3(spec.profileError)} + pin position ${mm3(spec.pinPosition)} + hole play ${mm3(spec.holePlay)} + shoulder band ${mm3(specE.pinDiaTol / 2)} + eccentricity ${mm3(spec.eccError)} − mean shoulder undersize ${mm3(shoulder.undersize)}`
     : `profile error ${mm3(spec.profileError)} + pin position ${mm3(spec.pinPosition)} + hole play ${mm3(spec.holePlay)} + pin diameter ${mm3(spec.pinDiaTol / 2)} + eccentricity ${mm3(spec.eccError)}`;
-  const fitNote = (
-    <span className="tol-fit">
-      {u.text(`Fitted clearances: profile worst case ${mm3(worstFit.profileClearance)} mm${statFit ? ` · ${pctT(spec.bindTarget)}: ${mm3(statFit.profileClearance)} mm` : ''}; inner holes worst case ${mm3(worstFit.innerHoleClearance)} mm${statFit ? ` · ${pctT(spec.bindTarget)}: ${mm3(statFit.innerHoleClearance)} mm` : ''}.`)}{' '}
-      {u.text(`Worst case = the stack rounded up to 0.005 mm, so no build can bind: profile stack = ${why} = ${mm3(st.profile)} mm; inner holes 2 × (hole position ${mm3(spec.innerHolePosition)} + pin diameter ${mm3(spec.innerPinDiaTol / 2)} + eccentricity ${mm3(spec.eccError)}).`)}
-      {statistical && ` Statistical = the smallest value (0.005 mm steps) at which at most ${pctT(spec.bindTarget)} of ${statFit?.trials ?? fitTrialsFor(spec.bindTarget)} random builds bind${statFitJob.fitting ? ': fitting…' : statFit ? ` (fit ${Math.round(statFit.elapsedMs)} ms)` : ': computing…'}.`}
-      {!proc && fit && (Math.abs(fit.profileClearance - spec.profileClearance) > 1e-9 || Math.abs(fit.innerHoleClearance - spec.innerHoleClearance) > 1e-9) && (
-        <> <button type="button" className="linkish" onClick={() => set({ profileClearance: fit.profileClearance, innerHoleClearance: fit.innerHoleClearance })}>Use the fitted clearances</button></>
+  const custom = !proc;
+  const refitted = custom && fit != null
+    && (Math.abs(fit.profileClearance - spec.profileClearance) > 1e-9 || Math.abs(fit.innerHoleClearance - spec.innerHoleClearance) > 1e-9);
+  const fitNote = custom ? (
+    <>
+      You edited a clearance or an error. Pick a process to start again from its typical values
+      {refitted && (
+        <>, or{' '}
+          <button type="button" className="linkish" onClick={() => fit && set({ profileClearance: fit.profileClearance, innerHoleClearance: fit.innerHoleClearance })}>use the fitted clearances</button>
+        </>
+      )}.
+    </>
+  ) : (
+    <>
+      {PROCESS_PRESETS.find((p) => p.id === proc)?.note}{' '}
+      {statistical && statFitJob.fitting ? 'Fitting the clearances…' : u.text(`Clearances fitted to it: ${mm3(spec.profileClearance)} mm around the disc, ${mm3(spec.innerHoleClearance)} mm in the inner holes.`)}
+    </>
+  );
+  const fitDetail = (
+    <div className="tol-fit">
+      <p>{u.text(`Around the disc (profile): ${mm3(worstFit.profileClearance)} mm covers the worst case${statFit ? `, ${mm3(statFit.profileClearance)} mm covers all but ${pctT(spec.bindTarget)} of builds` : ''}.`)}</p>
+      <p>{u.text(`Inner holes: ${mm3(worstFit.innerHoleClearance)} mm covers the worst case${statFit ? `, ${mm3(statFit.innerHoleClearance)} mm covers all but ${pctT(spec.bindTarget)} of builds` : ''}.`)}</p>
+      <p>{u.text(`The worst case adds every error up and rounds up to 0.005 mm, so no build can bind. Profile: ${why} = ${mm3(st.profile)} mm. Inner holes: 2 × (hole position ${mm3(spec.innerHolePosition)} + pin diameter ${mm3(spec.innerPinDiaTol / 2)} + eccentricity ${mm3(spec.eccError)}) = ${mm3(2 * st.inner)} mm.`)}</p>
+      {statistical && (
+        <p>{`The statistical fit is the smallest clearance (in 0.005 mm steps) at which at most ${pctT(spec.bindTarget)} of ${statFit?.trials ?? fitTrialsFor(spec.bindTarget)} random builds bind${statFitJob.fitting ? ': fitting…' : statFit ? ` (it took ${Math.round(statFit.elapsedMs)} ms)` : ': computing…'}.`}</p>
       )}
-    </span>
+    </div>
   );
 
   return (
@@ -152,13 +171,13 @@ export function ToleranceView({ slot, eff, result, index, tol }: {
           ...PROCESS_PRESETS.map((p) => ({ value: p.id, label: p.label, title: p.note })),
           ...(proc ? [] : [{ value: 'custom', label: 'Custom (edited values)' }]),
         ]}
-        note={<>{proc ? PROCESS_PRESETS.find((p) => p.id === proc)?.note : 'Custom: a clearance or a tolerance was edited. Pick a process to start again from its typical values.'} {fitNote}</>} />
-      <FieldRow label="Fit clearance for" help={HELP.tolFitMode} stacked>
-        <Segmented<'worst' | 'statistical'> label="Fit clearance for" size="sm" fullWidth value={spec.fitMode}
+        note={fitNote} />
+      <FieldRow label="Fit the clearances so that" help={HELP.tolFitMode} stacked>
+        <Segmented<'worst' | 'statistical'> label="Fit the clearances so that" size="sm" fullWidth value={spec.fitMode}
           onChange={(m) => refit({ fitMode: m })}
           options={[
-            { value: 'worst', label: 'Worst case (never binds)' },
-            { value: 'statistical', label: `Statistical (≤ ${pctT(spec.bindTarget)} of builds bind)` },
+            { value: 'worst', label: 'No build binds', title: 'Worst case: covers every error at its limit at once' },
+            { value: 'statistical', label: `At most ${pctT(spec.bindTarget)} bind`, title: 'Statistical: less play, but a few builds may need a part swapped or the disc lapped' },
           ]} />
       </FieldRow>
       {statistical && (
@@ -169,10 +188,10 @@ export function ToleranceView({ slot, eff, result, index, tol }: {
       {standoffR ? (
         <Switch checked={standoffR.pocketLocated} onChange={(v) => setPockets(eff, v)}
           label="Standoffs located in pockets" help={HELP.standoffPockets}
-          description={standoffR.pocketLocated ? 'Milled pockets of the standoff OD: hole play 0.02 mm' : 'Screwed on through clearance holes: hole play 0.1 mm'} />
+          description={u.text(standoffR.pocketLocated ? 'Milled pockets hold them: 0.02 mm of play' : 'Screwed on through clearance holes: 0.1 mm of play')} />
       ) : !integral && (
         <Switch checked={reamed} onChange={setReamed}
-          label="Reamed / dowel-fit holes" description={reamed ? 'Hole play 0.005 mm; DXF pin holes + 0.01 mm' : 'Plain clearance holes'} help={HELP.tolReamed} />
+          label="Reamed or dowel-fit pin holes" description={u.text(reamed ? 'The pins sit tight: 0.005 mm of play' : 'Off: plain clearance holes, usually the largest source of play')} help={HELP.tolReamed} />
       )}
 
       <ToleranceResults slot={slot} eff={eff} result={result} tol={tol} lever={lever} u={u}
@@ -180,19 +199,24 @@ export function ToleranceView({ slot, eff, result, index, tol }: {
         onClearance={(patch, text) => applyGearboxChange(slot, (g) => withTolerance(g, patch), u.text(`${who}: ${text}`))}
         processFixes={processFixes} onFix={(f) => applyFix(slot, f)} />
 
-      <h4 className="subgroup-h">Clearances (on purpose)</h4>
-      {shown(CLEARANCES).map(field)}
-      {shown(PLAYS).length > 0 && <h4 className="subgroup-h">Play and hole fit</h4>}
-      {shown(PLAYS).map(field)}
-      <h4 className="subgroup-h">Machining errors (±, random)</h4>
-      {shown(ERRORS).map((d) => (integral && d.k === 'profileError'
-        ? field({ ...d, label: 'Profile error (disc and teeth)' })
-        : field(d)))}
-      <Advanced label="Monte Carlo">
+      <Advanced label="Edit the clearances and errors" remember="tol.values" defaultOpen={custom}
+        badge={Object.keys(errs).length > 0 ? <span className="fix-badge is-inside">check inside</span> : undefined}>
+        <h4 className="subgroup-h">Clearances you leave on purpose</h4>
+        {shown(CLEARANCES).map(field)}
+        {shown(PLAYS).length > 0 && <h4 className="subgroup-h">Play and hole fit</h4>}
+        {shown(PLAYS).map(field)}
+        <h4 className="subgroup-h">Machining errors (plus or minus, random)</h4>
+        {shown(ERRORS).map((d) => (integral && d.k === 'profileError'
+          ? field({ ...d, label: 'Profile error (disc and teeth)' })
+          : field(d)))}
+        <h4 className="subgroup-h">Simulation</h4>
         <NumberField label="Random builds" unit="builds" value={spec.mcTrials} onChange={(v) => set({ mcTrials: v ?? spec.mcTrials })}
           defaultValue={1000} step={100} help={HELP.tolTrials} error={errs.mcTrials} />
         <NumberField label="Seed" value={spec.seed} onChange={(v) => set({ seed: v ?? 0 })} defaultValue={1} step={1}
           help={HELP.tolSeed} error={errs.seed} />
+      </Advanced>
+      <Advanced label="How the clearances are worked out" remember="tol.how">
+        {fitDetail}
       </Advanced>
     </div>
   );
@@ -207,20 +231,37 @@ function ToleranceResults({ slot, eff, result, tol, lever, u, onUseKc, onClearan
   const useKc = eff.useToleranceKc === true;
   const kcNow = result.kc;
   const kcLine = !useKc
-    ? `The checks use the typed Kc ${fixed(kcNow?.typedKc, 2)} and Kc life ${fixed(kcNow?.typedKcLife, 2)}.`
+    ? `The checks use the Kc you typed: ${fixed(kcNow?.typedKc, 2)} for strength, ${fixed(kcNow?.typedKcLife, 2)} for life.`
     : kcNow?.source === 'tolerance'
-      ? `The checks use the tolerance Kc ${fixed(kcNow.Kc, 2)} and Kc life ${fixed(kcNow.KcLife, 2)} (p95), not the typed ${fixed(kcNow.typedKc, 2)} / ${fixed(kcNow.typedKcLife, 2)}.`
-      : `The checks use the typed Kc ${fixed(kcNow?.typedKc, 2)} / ${fixed(kcNow?.typedKcLife, 2)} until the Monte Carlo has a value${r && r.valid && !r.statsShown ? ' (most builds bind: raise the clearance first)' : ''}.`;
+      ? `The checks use the tolerance Kc ${fixed(kcNow.Kc, 2)} and Kc life ${fixed(kcNow.KcLife, 2)} (most builds), not the typed ${fixed(kcNow.typedKc, 2)} and ${fixed(kcNow.typedKcLife, 2)}.`
+      : `The checks use the typed Kc ${fixed(kcNow?.typedKc, 2)} and ${fixed(kcNow?.typedKcLife, 2)} until the simulation has a value${r && r.valid && !r.statsShown ? ' (most builds bind: raise the clearance first)' : ''}.`;
   const kcSwitch = (
     <Switch checked={useKc} onChange={onUseKc} label="Use tolerance Kc in the checks" description={kcLine} help={HELP.tolUseKc} />
+  );
+  /** Load sharing and its switch: folded, and open when the checks use it. */
+  const kcFold = (body?: ReactNode) => (
+    <Advanced label="How evenly the pins share the load (Kc)" remember="tol.kc" defaultOpen={useKc}>
+      {body}
+      {kcSwitch}
+      {processFixes.length > 0 && (
+        <div className="fix-line">
+          <span className="fix-line-h">Tighter process</span>
+          {processFixes.map((f) => (
+            <button key={f.short} type="button" className={`fix-btn${fixesGearbox(f) ? ' is-pass' : ''}`} onClick={() => onFix(f)}>
+              {u.text(f.short)} <span className="fix-btn-res">({fixResultText(f)})</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </Advanced>
   );
 
   if (!r) {
     return (
       <div className="tol-results" role="status" aria-live="polite">
-        {tol.progress != null ? <ProgressBar fraction={tol.progress} label="Tolerance Monte Carlo" /> : null}
-        <p className="muted">{tol.pending || tol.progress != null ? 'Running the tolerance Monte Carlo…' : 'The tolerance analysis runs in the background.'}</p>
-        {kcSwitch}
+        {tol.progress != null ? <ProgressBar fraction={tol.progress} label="Simulating random builds" /> : null}
+        <p className="muted">{tol.pending || tol.progress != null ? 'Simulating random builds with your machining errors…' : 'The simulation runs in the background.'}</p>
+        {kcFold()}
       </div>
     );
   }
@@ -228,15 +269,15 @@ function ToleranceResults({ slot, eff, result, tol, lever, u, onUseKc, onClearan
     return (
       <div className="tol-results">
         <Notice kind="error" title="The tolerance analysis cannot run">
-          <ul className="plain-list">{r.errors.slice(0, 4).map((e) => <li key={e}>{u.text(e)}</li>)}</ul>
+          <ul className="plain-list">{r.errors.slice(0, 4).map((e) => <li key={e}>{u.text(plainError(e))}</li>)}</ul>
         </Notice>
-        {kcSwitch}
+        {kcFold()}
       </div>
     );
   }
   const b = r.binding;
   const bl = r.backlash;
-  const tip = (rad: number) => (lever != null && fin(rad) ? u.fu('length', rad * lever, { dp: u.prefs.length === 'in' ? 2 : 3 }) : null);
+  const tip = (rad: number) => (lever != null && fin(rad) ? u.fu('length', rad * lever, { dp: 1 }) : null);
   const p95 = bl.mc.p95;
   const twist = r.stiffness.twistReq;
   const tipTotal = lever != null && fin(p95) ? (p95 + twist) * lever : null;
@@ -246,35 +287,41 @@ function ToleranceResults({ slot, eff, result, tol, lever, u, onUseKc, onClearan
   const stat = r.spec.fitMode === 'statistical' ? r.fit.statistical : null;
   const sugP = stat && fin(stat.profileClearance) ? stat.profileClearance : b.suggestedProfileClearance;
   const sugI = stat && fin(stat.innerHoleClearance) ? stat.innerHoleClearance : b.suggestedInnerHoleClearance;
-  const why = stat ? `so at most ${pctT(r.spec.bindTarget)} of builds bind` : 'so the worst-case stack cannot bind';
+  const why = stat ? `so at most ${pctT(r.spec.bindTarget)} of builds bind` : 'so no build can bind';
   // the statistical share comes from the fit's own large sample (the analysis sample is too small for a 1% tail)
   const needP = b.binds && r.spec.profileClearance < sugP - 1e-9;
   const needI = b.innerBinds && r.spec.innerHoleClearance < sugI - 1e-9;
   const fixButtons = (
     <>
       {needP && (
-        <Button size="sm" variant="primary" onClick={() => onClearance({ profileClearance: sugP }, `profile clearance → ${sugP.toFixed(3)} mm, ${why}.`)}>
-          {u.text(`Profile clearance → ${sugP.toFixed(3)} mm`)}
+        <Button size="sm" variant="primary" onClick={() => onClearance({ profileClearance: sugP }, `profile clearance set to ${sugP.toFixed(3)} mm, ${why}.`)}>
+          {u.text(`Set the profile clearance to ${sugP.toFixed(3)} mm`)}
         </Button>
       )}
       {needI && (
-        <Button size="sm" variant={needP ? 'secondary' : 'primary'} onClick={() => onClearance({ innerHoleClearance: sugI }, `inner hole clearance → ${sugI.toFixed(3)} mm, ${why}.`)}>
-          {u.text(`Inner hole clearance → ${sugI.toFixed(3)} mm`)}
+        <Button size="sm" variant={needP ? 'secondary' : 'primary'} onClick={() => onClearance({ innerHoleClearance: sugI }, `inner hole clearance set to ${sugI.toFixed(3)} mm, ${why}.`)}>
+          {u.text(`Set the inner hole clearance to ${sugI.toFixed(3)} mm`)}
         </Button>
       )}
     </>
   );
-  const bwRow = (label: string, rad: number, note?: ReactNode) => ({
-    label, value: <>{arcminDeg(rad)}{tip(rad) && <span className="tol-tip"> · {tip(rad)} at the tip</span>}</>, note,
-  });
+  /** One kind of build: its play at the output and what that does at the tool tip. */
+  const builds: { name: string; sub: string; rad: number; main?: boolean }[] = [
+    ...(r.statsShown ? [
+      { name: 'Most builds', sub: '95 of 100 have less', rad: bl.mc.p95, main: true },
+      { name: 'Typical build', sub: 'half have less', rad: bl.mc.p50 },
+    ] : []),
+    { name: 'Perfect parts', sub: 'only your clearances', rad: bl.design.total },
+    { name: 'Worst case', sub: 'every error at its limit', rad: bl.worst.total },
+  ];
 
   return (
     <div className="tol-results" aria-live="polite">
-      {tol.pending && <div className="tol-updating">{tol.progress != null ? <ProgressBar fraction={tol.progress} label="Tolerance Monte Carlo" /> : null}<span className="muted">Updating…</span></div>}
+      {tol.pending && <div className="tol-updating">{tol.progress != null ? <ProgressBar fraction={tol.progress} label="Simulating random builds" /> : null}<span className="muted">Updating…</span></div>}
 
       {(b.binds || b.innerBinds) && stat && !needP && !needI ? (
         <Notice kind="info" title={`About ${pctT(Math.max(stat.ringProb, stat.innerProb))} of builds may bind at assembly`}>
-          <p>{u.text(`Statistical fit (target ${pctT(r.spec.bindTarget)}): the worst-case stack (${b.requiredProfileClearance.toFixed(3)} mm at the pins, ${b.requiredInnerHoleClearance.toFixed(3)} mm in the inner holes) is not covered. Select parts or lap the disc on the builds that bind.`)}</p>
+          <p>{u.text(`You accept up to ${pctT(r.spec.bindTarget)}. Covering every build would take ${b.requiredProfileClearance.toFixed(3)} mm around the disc and ${b.requiredInnerHoleClearance.toFixed(3)} mm in the inner holes. When one binds, swap a part or lap the disc.`)}</p>
         </Notice>
       ) : (b.binds || b.innerBinds) ? (
         <Notice kind={manyBind ? 'error' : 'warning'}
@@ -282,73 +329,81 @@ function ToleranceResults({ slot, eff, result, tol, lever, u, onUseKc, onClearan
             ? `${pct(r.bindProb)} of the random builds bind`
             : b.binds && b.innerBinds ? 'The disc and the inner pins can bind' : b.binds ? 'The disc can bind on the outer pins' : 'The inner pins can bind in their holes'}
           actions={fixButtons}>
-          {b.binds && <p>{u.text(`Worst-case stack ${b.requiredProfileClearance.toFixed(3)} mm is more than the profile clearance ${r.spec.profileClearance.toFixed(3)} mm (minimum gap ${b.minGapWorst.toFixed(3)} mm). ${pct(b.interferenceProb)} of the random builds jam somewhere in a turn.`)}</p>}
-          {b.innerBinds && <p>{u.text(`Inner holes: worst-case stack ${b.requiredInnerHoleClearance.toFixed(3)} mm (diametral) is more than the inner hole clearance ${r.spec.innerHoleClearance.toFixed(3)} mm. ${pct(b.innerInterferenceProb)} of the random builds do not fit.`)}</p>}
-          {someBind && <p>The backlash and Kc statistics below use only the {r.freeBuilds} of {r.trials} builds that fit and turn.</p>}
+          {b.binds && <p>{u.text(`With every error at its limit the disc needs ${b.requiredProfileClearance.toFixed(3)} mm of clearance all round, and it has ${r.spec.profileClearance.toFixed(3)} mm. ${pct(b.interferenceProb)} of the random builds jam somewhere in a turn.`)}</p>}
+          {b.innerBinds && <p>{u.text(`The inner holes need ${b.requiredInnerHoleClearance.toFixed(3)} mm of clearance, and they have ${r.spec.innerHoleClearance.toFixed(3)} mm. ${pct(b.innerInterferenceProb)} of the random builds do not fit.`)}</p>}
+          {someBind && <p>The numbers below use only the {r.freeBuilds} of {r.trials} builds that fit and turn.</p>}
         </Notice>
       ) : (
-        <p className="tol-ok"><span className="st st-ok"><i className="st-sq" aria-hidden="true" />NO BINDING</span> {u.text(`Worst-case gap ${z3(b.minGapWorst)} mm at the pins, ${z3(b.innerMinGapWorst)} mm in the inner holes.`)}</p>
+        <p className="tol-ok">
+          <StatusChip kind="ok">Always turns freely</StatusChip>{' '}
+          {b.minGapWorst < 5e-4 && b.innerMinGapWorst < 5e-4
+            ? 'Even with every error at its limit, nothing jams.'
+            : u.text(`Even with every error at its limit, ${z3(b.minGapWorst)} mm is left at the outer pins and ${z3(b.innerMinGapWorst)} mm in the inner holes.`)}
+        </p>
       )}
 
       <h4 className="subgroup-h tol-h">Backlash at the output <InfoTip help={HELP.tolBacklash} label="Backlash" /></h4>
       <p className="tol-explain">
-        Backlash is the free play at the output: how far you can rock the output back and forth by hand while the motor
-        holds still, before the gears push back. It is measured in <strong>arcminutes (′)</strong>: 1′ = 1/60 of a degree,
-        so 60′ = 1°. One degree of play moves a point 1 m away by about 17.5 mm.
+        Backlash is free play: how far you can rock the output by hand while the motor holds still. It is measured in arcminutes
+        (′), and 60′ is one degree.
       </p>
       {!r.statsShown ? (
         <Notice kind="error" title="Most builds bind: raise the clearance" actions={fixButtons}>
-          <p>Only {r.freeBuilds} of {r.trials} random builds fit and turn, too few for backlash and Kc statistics.</p>
+          <p>Only {r.freeBuilds} of {r.trials} random builds fit and turn, too few to say how much play a real one has.</p>
         </Notice>
       ) : null}
-      <DataTable columns={1} rows={[
-        bwRow('Design (no errors)', bl.design.total,
-          `Perfect parts: only the clearances you chose. Disc on the outer pins ${arcmin(bl.design.ring)} + output pins in their holes ${arcmin(bl.design.inner)}; ${eff.outerPin.construction === 'shoulderBolt' ? 'shoulders at their mean undersize' : eff.outerPin.construction === 'standoff' ? 'no bushing play (standoffs)' : r.integral ? 'no pins or plays' : 'bushing play at its average'}.`),
-        ...(r.statsShown ? [
-          bwRow('Typical build (p50)', bl.mc.p50, `Half of real builds have less play than this (from ${r.freeBuilds} simulated builds with random machining errors).`),
-          bwRow('Most builds (p95)', bl.mc.p95, '95 of 100 builds have less play than this. Use this number to plan.'),
-        ] : []),
-        bwRow('Worst case', bl.worst.total, 'Every error and every play lined up the loose way at once: an upper bound that real builds almost never reach.'),
-      ]} />
-      {r.statsShown && bl.mc.p50 < bl.design.total && (
-        <p className="tol-note muted">Random errors usually leave less play than the design: the tightest of the scattered pins stops the disc first.</p>
-      )}
-
-      <h4 className="subgroup-h">Load sharing (as built, before run-in)</h4>
-      {r.statsShown && (
-        <DataTable columns={1} rows={[
-          { label: 'Kc strength (at T_des)', value: `${fixed(r.kc.strength.p50, 2)} p50 · ${fixed(r.kc.strength.p95, 2)} p95`, note: `typed ${fixed(r.kc.typedKc, 2)}; design gaps ${fixed(r.kc.designStrength, 2)}`, flag: fin(r.kc.strength.p95) && r.kc.strength.p95 > r.kc.typedKc ? 'marginal' : undefined },
-          { label: 'Kc life (at T_req)', value: `${fixed(r.kc.life.p50, 2)} p50 · ${fixed(r.kc.life.p95, 2)} p95`, note: `typed ${fixed(r.kc.typedKcLife, 2)}; design gaps ${fixed(r.kc.designLife, 2)}`, flag: fin(r.kc.life.p95) && r.kc.life.p95 > r.kc.typedKcLife ? 'marginal' : undefined },
-        ]} />
-      )}
-      <p className="tol-note muted">An upper bound for the parts as built, before run-in: only the outer pin contact and bending give way (the disc, housing and bearing are taken as rigid), and running in lowers it.</p>
-      {kcSwitch}
-      {processFixes.length > 0 && (
-        <div className="fix-line">
-          <span className="fix-line-h">Tighter process</span>
-          {processFixes.map((f) => (
-            <button key={f.short} type="button" className={`fix-btn${f.passesTarget ? ' is-pass' : ''}`} onClick={() => onFix(f)}>
-              {u.text(f.short)} <span className="fix-btn-res">({fixResultText(f)})</span>
-            </button>
+      <table className="ctable">
+        <thead>
+          <tr><th scope="col">Parts</th><th scope="col">Play</th>{lever != null && <th scope="col">At the tool tip</th>}</tr>
+        </thead>
+        <tbody>
+          {builds.map((x) => (
+            <tr key={x.name} className={x.main ? 'is-main' : undefined}>
+              <th scope="row">{x.name} <small>{x.sub}</small></th>
+              <td>{arcminDeg(x.rad)}</td>
+              {lever != null && <td>{tip(x.rad) ?? DASH}</td>}
+            </tr>
           ))}
-        </div>
+        </tbody>
+      </table>
+      {r.statsShown && bl.mc.p50 < bl.design.total && (
+        <p className="tol-note muted">Real parts can have less play than perfect ones: the tightest pin stops the disc first.</p>
       )}
 
-      <h4 className="subgroup-h">Stiffness and tip</h4>
+      <h4 className="subgroup-h">Under load</h4>
       <DataTable columns={1} rows={[
-        { label: 'Torsional stiffness', value: `${u.fu('torque', r.stiffness.Kt_Nm_per_arcmin, { dp: 2 })} per arcmin`, note: `pin spring ${num(r.stiffness.life.k / 1000, 1)} kN/mm (contact ${num(r.stiffness.life.kc / 1000, 1)}${Number.isFinite(r.stiffness.life.kb) ? `, bending ${num(r.stiffness.life.kb / 1000, 1)}` : ', rigid teeth'})` },
-        { label: 'Twist at T_req', value: arcminDeg(twist, 2), note: 'How far the output winds up elastically under the working torque, on top of the backlash.' },
         ...(lever != null ? [{
-          label: 'Tool tip slop', value: tipTotal != null ? u.fu('length', tipTotal, { dp: u.prefs.length === 'in' ? 2 : 3 }) : DASH,
-          note: u.text(`How far the tool tip can move from this joint's play alone: (p95 backlash + twist) × ${lever.toFixed(0)} mm from this joint to the tip, in the straight-out pose.`),
+          label: 'Tool tip slop', value: tipTotal != null ? u.fu('length', tipTotal, { dp: 1 }) : DASH,
+          explain: u.text(`How far this joint alone lets the tool tip move: its play in most builds plus its twist, ${lever.toFixed(0)} mm from the tip with the arm straight out.`),
         }] : []),
+        { label: 'Twist at the working torque', value: arcminDeg(twist, 2), explain: 'How far the output winds up under T_req, on top of the play.' },
+        {
+          label: 'Torsional stiffness', value: `${u.fu('torque', r.stiffness.Kt_Nm_per_arcmin, { dp: 2 })} per arcmin`,
+          explain: `Counts the outer pins only (${num(r.stiffness.life.k / 1000, 1)} kN/mm each: contact ${num(r.stiffness.life.kc / 1000, 1)}${Number.isFinite(r.stiffness.life.kb) ? `, bending ${num(r.stiffness.life.kb / 1000, 1)}` : ', rigid teeth'}). The inner pins, bearing and housing make the real gearbox softer.`,
+        },
       ]} />
-      <p className="tol-note muted">Stiffness counts the outer pin contact and bending only; the inner pins, standoffs, bearing and housing make the real gearbox softer.</p>
+
+      {kcFold(
+        <>
+          <p className="tol-note muted">Machining errors leave some pins carrying more than their share. Kc says how much more the busiest pin carries.</p>
+          {r.statsShown && (
+            <DataTable columns={1} rows={[
+              { label: 'Kc for strength', value: `${fixed(r.kc.strength.p95, 2)} in most builds`, note: `typical ${fixed(r.kc.strength.p50, 2)}, perfect parts ${fixed(r.kc.designStrength, 2)}, you typed ${fixed(r.kc.typedKc, 2)}`, flag: fin(r.kc.strength.p95) && r.kc.strength.p95 > r.kc.typedKc ? 'marginal' : undefined },
+              { label: 'Kc for life', value: `${fixed(r.kc.life.p95, 2)} in most builds`, note: `typical ${fixed(r.kc.life.p50, 2)}, perfect parts ${fixed(r.kc.designLife, 2)}, you typed ${fixed(r.kc.typedKcLife, 2)}`, flag: fin(r.kc.life.p95) && r.kc.life.p95 > r.kc.typedKcLife ? 'marginal' : undefined },
+            ]} />
+          )}
+          <p className="tol-note muted">This is an upper bound for parts as built, before run-in. Only the outer pins give way in the model, and running in wears the high spots down.</p>
+        </>,
+      )}
 
       {r.sensitivity && (
-        <Advanced label="What drives it (sensitivity)">
-          <SensList title="Share of the worst-case backlash (each term alone, clearances included; not a variance)" items={r.sensitivity.backlash} fmt={(v) => arcmin(v)} />
-          <SensList title="Share of the Kc variance (each random term alone)" items={r.sensitivity.kc} />
+        <Advanced label="Which errors matter most" remember="tol.sens">
+          <p className="tol-note muted">
+            With perfect parts, {arcmin(bl.design.ring)} of the play is at the outer pins and {arcmin(bl.design.inner)} is in the inner holes
+            ({eff.outerPin.construction === 'shoulderBolt' ? 'shoulders at their mean undersize' : eff.outerPin.construction === 'standoff' ? 'no bushing play with standoffs' : r.integral ? 'no pins, so no pin play' : 'bushing play at its average'}).
+          </p>
+          <SensList title="Share of the worst-case backlash, each one alone" items={r.sensitivity.backlash} fmt={(v) => arcmin(v)} />
+          <SensList title="Share of the uneven load (Kc variance), each random error alone" items={r.sensitivity.kc} />
         </Advanced>
       )}
       <span className="visually-hidden">{slot}</span>
@@ -367,7 +422,7 @@ function SensList({ title, items, fmt }: { title: string; items: { term: string;
             <li key={x.term}>
               <span className="tol-sens-l">{x.label}</span>
               <span className="tol-sens-bar" aria-hidden="true"><i style={{ width: `${Math.max(2, x.share * 100)}%` }} /></span>
-              <span className="tol-sens-v">{pct(x.share)}{fmt ? ` · ${fmt(x.value)}` : ''}</span>
+              <span className="tol-sens-v">{pct(x.share)}{fmt ? ` (${fmt(x.value)})` : ''}</span>
             </li>
           ))}
         </ul>
@@ -376,86 +431,108 @@ function SensList({ title, items, fmt }: { title: string; items: { term: string;
   );
 }
 
-/** Collapsed-section summary: "Backlash 14.2′ (p95) · Kc 1.60" or the binding / running state. */
+/** Collapsed-section summary: "14.2′ (0.24°) play", or the binding / running state. */
 export function ToleranceSummary({ slot }: { slot: Slot }) {
   const t = useTolerance(slot);
   const r = t.result;
-  if (!r) return <>{t.progress != null ? `running ${Math.round(t.progress * 100)}%` : 'computing…'}</>;
-  if (!r.valid) return <>check the tolerance inputs</>;
-  if (!r.statsShown) return <>MOST BUILDS BIND ({pct(r.bindProb)}) · raise the clearance</>;
-  const bind = r.binding.binds || r.binding.innerBinds ? `CAN BIND (${pct(r.bindProb)}) · ` : '';
-  return <>{bind}Backlash {arcminDeg(r.backlash.mc.p95)} p95 · Kc {fixed(r.kc.strength.p95, 2)}</>;
+  if (!r) return <>{t.progress != null ? `Working, ${Math.round(t.progress * 100)}%` : 'Working…'}</>;
+  if (!r.valid) return <>Check its inputs</>;
+  if (!r.statsShown) return <>Most builds bind ({pct(r.bindProb)})</>;
+  if (r.binding.binds || r.binding.innerBinds) return <>Can bind ({pct(r.bindProb)})</>;
+  return <>{arcminDeg(r.backlash.mc.p95)} play</>;
 }
 
 // ---------------------------------------------------------------------------
 // Arm item: tip slop of every joint
 // ---------------------------------------------------------------------------
 
-export function useArmSlop() {
-  const { state } = useStore();
-  const all = useAllTolerance();
-  return useMemo(() => {
-    const levers = armTipLevers(state.arm);
-    const per = state.arm.joints.map((j) => {
-      if (j.drive !== 'cycloidal') return null;
-      const r = all[j.id];
-      if (!r || !r.valid || !r.statsShown || !fin(r.backlash.mc.p95)) return null;
-      return { backlash: r.backlash.mc.p95, twist: r.stiffness.twistReq };
-    });
-    return { levers, slop: armTipSlop(levers, per), all };
-  }, [state.arm, all]);
+type AllTolerance = Record<string, ToleranceResult | null>;
+
+/**
+ * The tip slop of the arm from the results so far. The joints are worked out one after the other, so until `done` reaches
+ * `geared` the sum is only part of the answer and is not shown as the total.
+ */
+export function armSlopOf(arm: ArmInputs, all: AllTolerance) {
+  const geared = arm.joints.filter((j) => j.drive === 'cycloidal');
+  const per = arm.joints.map((j) => {
+    if (j.drive !== 'cycloidal') return null;
+    const r = all[j.id];
+    if (!r || !r.valid || !r.statsShown || !fin(r.backlash.mc.p95)) return null;
+    return { backlash: r.backlash.mc.p95, twist: r.stiffness.twistReq };
+  });
+  return { slop: armTipSlop(armTipLevers(arm), per), geared: geared.length, done: geared.filter((j) => all[j.id]).length };
+}
+
+/** The same in a few words for the closed section: "Up to 41.6 mm". */
+export function armSlopText({ slop, geared, done }: ReturnType<typeof armSlopOf>, len: (mm: number) => string): string {
+  if (!geared) return 'No gearboxes';
+  if (done < geared) return 'Working…';
+  if (!slop.counted) return 'Check the gearboxes';
+  return `Up to ${len(slop.sum)}${slop.counted < geared ? `, ${slop.counted} of ${geared} joints` : ''}`;
 }
 
 export function ArmSlopCard() {
   const { state, u, openSection } = useStore();
-  const { slop, all } = useArmSlop();
+  const all = useAllTolerance();
+  const { slop, geared, done } = useMemo(() => armSlopOf(state.arm, all), [state.arm, all]);
   const joints = state.arm.joints;
+  const len = (mm: number) => u.fu('length', mm, { dp: 1 });
+  const total = done === geared && slop.counted > 0;
+  const added = done < geared ? `Working: ${done} of the ${geared} gearboxes done so far.`
+    : !slop.counted ? undefined
+    : slop.counted < geared ? `${slop.counted} of the ${geared} gearboxes added up.`
+      : geared === 1 ? 'The one gearbox on the arm.' : `All ${geared} gearboxes added up.`;
   return (
     <div className="tol-arm">
-      <ResponsiveTable threshold={400} className="tol-arm-table">
+      {total && (
+        <p className="tol-lead">
+          Play and twist in the gearboxes can move the tool tip by up to <strong>{len(slop.sum)}</strong>, and by about <strong>{len(slop.rss)}</strong> in practice.
+        </p>
+      )}
+      <table className="ctable">
         <thead>
-          <tr><th scope="col">Joint</th><th scope="col">Lever</th><th scope="col">Backlash p95</th><th scope="col">Twist</th><th scope="col">Tip</th></tr>
+          <tr><th scope="col">Joint</th><th scope="col">Play</th><th scope="col">Twist</th><th scope="col">Moves the tip</th></tr>
         </thead>
         <tbody>
           {joints.map((j, i) => {
             const s = slop.joints[i];
             const r = j.drive === 'cycloidal' ? all[j.id] : null;
-            const state2 = j.drive !== 'cycloidal' ? 'servo, not modelled'
-              : !r ? 'computing…'
-                : !r.valid ? 'input error'
+            const waiting = j.drive !== 'cycloidal' ? 'servo, not included'
+              : !r ? 'working…'
+                : !r.valid ? 'check its inputs'
                   : !r.statsShown ? 'most builds bind' : null;
+            const name = `J${i + 1}${j.name.trim() ? ` ${j.name.trim()}` : ''}`;
             return (
               <tr key={j.id}>
-                <td data-label="Joint">
+                <th scope="row">
                   {j.drive === 'cycloidal'
-                    ? <button type="button" className="linkish strong" onClick={() => openSection('tolerance', j.id)}>J{i + 1}{j.name.trim() ? ` ${j.name.trim()}` : ''}</button>
-                    : <>J{i + 1}{j.name.trim() ? ` ${j.name.trim()}` : ''}</>}
-                </td>
-                <td data-label="Lever">{u.fu('length', s.lever, { dp: 0 })}</td>
-                {state2 ? <td colSpan={3} className="muted">{state2}</td> : (
+                    ? <button type="button" className="linkish strong" onClick={() => openSection('tolerance', j.id)}>{name}</button>
+                    : name}
+                  <small>{u.fu('length', s.lever, { dp: 0 })} from the tip</small>
+                </th>
+                {waiting ? <td colSpan={3} className="is-text">{waiting}</td> : (
                   <>
-                    <td data-label="Backlash p95">{arcminDeg(s.backlash)}</td>
-                    <td data-label="Twist">{arcmin(s.twist, 2)}</td>
-                    <td data-label="Tip">{s.tip != null ? u.fu('length', s.tip, { dp: u.prefs.length === 'in' ? 2 : 3 }) : DASH}</td>
+                    <td>{arcminDeg(s.backlash)}</td>
+                    <td>{arcmin(s.twist, 2)}</td>
+                    <td className="strong">{s.tip != null ? len(s.tip) : DASH}</td>
                   </>
                 )}
               </tr>
             );
           })}
         </tbody>
-      </ResponsiveTable>
+      </table>
       <DataTable columns={1} rows={[
-        { label: 'Arm total, worst case (sum)', value: slop.counted ? u.fu('length', slop.sum, { dp: u.prefs.length === 'in' ? 2 : 3 }) : DASH, note: `${slop.counted} gearbox joint${slop.counted === 1 ? '' : 's'} counted` },
-        { label: 'Arm total, RSS', value: slop.counted ? u.fu('length', slop.rss, { dp: u.prefs.length === 'in' ? 2 : 3 }) : DASH, note: 'root-sum-square: the likely spread when the joints are independent' },
+        { label: 'Whole arm, at most', value: total ? len(slop.sum) : DASH, explain: added },
+        { label: 'Whole arm, likely', value: total ? len(slop.rss) : DASH, explain: 'The joints rarely all slip the same way at once (root-sum-square).' },
       ]} />
-      <p className="tol-note muted">Each joint: (Monte Carlo p95 backlash + twist at T_req) × the lever from its axis to the tool tip in the worst-case (straight-out) pose. Servo joints are not modelled.</p>
+      <p className="tol-note muted">Each joint: its play in most builds (p95) plus its twist at the working torque, times its distance to the tool tip with the arm straight out. Servo joints are not included.</p>
     </div>
   );
 }
 
 export function ArmSlopSummary() {
-  const { u } = useStore();
-  const { slop } = useArmSlop();
-  if (!slop.counted) return <>computing…</>;
-  return <>tip {u.fu('length', slop.sum, { dp: 2 })} sum · {u.fu('length', slop.rss, { dp: 2 })} RSS</>;
+  const { state, u } = useStore();
+  const all = useAllTolerance();
+  return <>{armSlopText(armSlopOf(state.arm, all), (mm) => u.fu('length', mm, { dp: 1 }))}</>;
 }

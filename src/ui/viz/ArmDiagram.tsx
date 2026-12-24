@@ -1,17 +1,18 @@
 import { useId } from 'react';
-import { jointLabel, type ArmInputs } from '../../calc';
+import { jointLabel, jointPos, type ArmInputs } from '../../calc';
 import { Segmented } from '../components/primitives';
 import { HELP } from '../help';
 import { useStore } from '../store';
 
 import { hit, layoutArm, placeLabels, type Box, type LabelRequest, type PoseMode } from './armLayout';
 import { PitchJoint, RollSymbol, YawBack, YawFront } from './armSymbols';
+import { labelWidth } from './poseLabels';
 import { useWidth } from './useWidth';
 
 /** Drawing input: finite, non-negative, and capped so absurd values (an invalid arm) still give a finite picture. */
 const clean = (x: number) => (Number.isFinite(x) && x > 0 ? Math.min(x, 1e7) : 0);
 const A = 5; // arrowhead length
-const CHAR_W = 6.4; // IBM Plex Mono advance at 10.5 px, for label collision checks
+const CHAR_W = 6.4; // IBM Plex Mono advance at 10.5 px, for label collision checks (joint names use the text face: labelWidth)
 const textW = (s: string) => s.length * CHAR_W;
 const LINK_HALF = 4.5; // half the drawn link thickness
 const trunc = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
@@ -24,7 +25,7 @@ function Legend() {
         <svg width={30} height={26} viewBox="0 0 30 26" aria-hidden="true">
           <PitchJoint cx={13} cy={14} r={6} />
         </svg>
-        pitch
+        Pitch: swings up and down
       </li>
       <li>
         <svg width={44} height={26} viewBox="0 0 44 26" aria-hidden="true">
@@ -32,14 +33,14 @@ function Legend() {
           <YawBack cx={22} cy={13} rx={16} ry={4.5} />
           <YawFront cx={22} cy={13} rx={16} ry={4.5} />
         </svg>
-        yaw (vertical axis)
+        Yaw: turns around a vertical axis
       </li>
       <li>
         <svg width={44} height={26} viewBox="0 0 44 26" aria-hidden="true">
           <line className="dr-axis" x1={1} x2={43} y1={13} y2={13} />
           <RollSymbol cx={20} cy={13} ry={10} />
         </svg>
-        roll (axis along link)
+        Roll: twists along the link
       </li>
     </ul>
   );
@@ -100,7 +101,7 @@ export function ArmDiagram({ arm }: { arm: ArmInputs }) {
   const innerW = Math.max(60, W - leftM - rightM);
   const innerH = 300;
   const scale = Math.max(1e-9, Math.min(modelW > 0 ? innerW / modelW : 99, modelH > 0 ? innerH / modelH : 99, 1.15));
-  const H = Math.ceil(topM + modelH * scale + bottomM);
+  const baseH = Math.ceil(topM + modelH * scale + bottomM);
 
   const shiftX = Math.max(0, Math.min(90, (innerW - modelW * scale) / 2));
   const px = (p: { x: number; y: number }) => ({ x: leftM + shiftX + (p.x - geo.bbox.minX) * scale, y: topM + (geo.bbox.maxY - p.y) * scale });
@@ -228,7 +229,7 @@ export function ArmDiagram({ arm }: { arm: ArmInputs }) {
     const xa = P[first].x;
     const xb = P[n].x;
     const y = P[first].y - 22 - (levels - 1) * 34;
-    const txt = `REACH ${len_(reachMm)}`;
+    const txt = `Reach ${len_(reachMm)}`;
     obstacles.push({ x1: (xa + xb) / 2 - textW(txt) / 2, x2: (xa + xb) / 2 + textW(txt) / 2, y1: y - 16, y2: y, text: true });
     ext('re-a', xa, P[first].y - rJ[first] - 2, xa, y - 4);
     ext('re-b', xb, P[n].y - 6, xb, y - 4);
@@ -275,16 +276,32 @@ export function ArmDiagram({ arm }: { arm: ArmInputs }) {
   const reqs: LabelRequest[] = joints.map((j, i) => {
     const l1 = trunc(jointLabel(j, i), 19);
     const bracket = i === 0 && yawBase && vertical[0] && linkPx[0] < 16 && lm[0] > 0 ? ` + ${mass_(lm[0])} bracket` : '';
-    const l2 = `${mass_(jm[i])}${bracket}${j.drive === 'servo' ? ' · servo' : ''}`;
-    const w = Math.max(textW(l1), textW(l2));
+    const l2 = `${mass_(jm[i])}${bracket}${j.drive === 'servo' ? ', servo' : ''}`;
+    const w = Math.max(labelWidth(l1), textW(l2));
     const rr = j.motion === 'roll' ? rollRy(i) : j.motion === 'yaw' && i > 0 ? rJ[i] + 8 : rJ[i];
     const base = i === 0 && yawBase;
     const vert = vertical[i] || (i > 0 && vertical[i - 1] && !vertical[i]) ? 'v' : 'h';
     const prefer = base ? ['S' as const] : vert === 'v' ? ['E' as const, 'W' as const, 'N' as const] : ['S' as const, 'N' as const, 'SE' as const, 'SW' as const];
-    return { key: i, ax: base ? x0 : P[i].x, ay: base ? yGround : P[i].y, r: base ? 2 : rr, w, h: 24, prefer, l1, l2 } as LabelRequest & { l1: string; l2: string };
+    return { key: i, ax: base ? x0 : P[i].x, ay: base ? yGround : P[i].y, r: base ? 2 : rr, w, h: 25, prefer, l1, l2 } as LabelRequest & { l1: string; l2: string };
   });
-  const placedLabels = placeLabels(reqs, obstacles, { W, H });
-  const labelText = reqs as (LabelRequest & { l1: string; l2: string })[];
+  // a crowded drawing (a phone, a long arm straight out) grows downwards until every label has a spot of its own; a name
+  // that still has none is cut to its number, "J4", which the joint list spells out
+  let H = baseH;
+  let labelText = reqs as (LabelRequest & { l1: string; l2: string })[];
+  let placedLabels = placeLabels(labelText, obstacles, { W, H });
+  for (let extra = 26; extra <= 104 && placedLabels.some((p) => !p.clear); extra += 26) {
+    const more = placeLabels(labelText, obstacles, { W, H: baseH + extra });
+    if (more.filter((p) => p.clear).length > placedLabels.filter((p) => p.clear).length) { placedLabels = more; H = baseH + extra; }
+  }
+  if (placedLabels.some((p) => !p.clear)) {
+    labelText = labelText.map((r, i) => {
+      if (placedLabels[i].clear) return r;
+      const l1 = jointPos(i);
+      const l2 = mass_(jm[i]);
+      return { ...r, l1, l2, w: Math.max(labelWidth(l1), textW(l2)) };
+    });
+    placedLabels = placeLabels(labelText, obstacles, { W, H });
+  }
 
   const label = mode === 'ready'
     ? `Arm side view to scale in the ready pose: ${n} joint${n > 1 ? 's' : ''}, total mass ${u.fu('mass', totalMass, { dp: 1, trim: true })}. The torques use the worst case, arm straight out.`
@@ -386,8 +403,8 @@ export function ArmDiagram({ arm }: { arm: ArmInputs }) {
             return (
               <g key={p.key}>
                 {p.lead && <line className="dr-lead" x1={p.lead[0]} y1={p.lead[1]} x2={p.lead[2]} y2={p.lead[3]} />}
-                <text x={x} y={p.box.y1 + 10} textAnchor={ta} className="dr-joint-name">{t.l1}</text>
-                <text x={x} y={p.box.y1 + 22} textAnchor={ta} className="dr-text">{t.l2}</text>
+                <text x={x} y={p.box.y1 + 11} textAnchor={ta} className="dr-joint-name">{t.l1}</text>
+                <text x={x} y={p.box.y1 + 23} textAnchor={ta} className="dr-text">{t.l2}</text>
               </g>
             );
           })}
@@ -395,11 +412,8 @@ export function ArmDiagram({ arm }: { arm: ArmInputs }) {
       </svg>
       <Legend />
       <p className="armfig-cap">
-        {mode === 'ready'
-          ? 'Ready pose, to scale. The shoulder (first pitch) sits on the base, the upper arm points up so the elbow is above it, and later links point out. '
-          : 'Worst-case pose, to scale: the base column is vertical and every link from the first pitch joint on is straight out. '}
-        <strong>The torques and bearing loads below always use the worst case (arm straight out)</strong>, whichever pose is drawn.
-        Symbols grow a little with joint mass.
+        {mode === 'ready' ? 'Drawn to scale in the ready pose. ' : 'Drawn to scale with every link straight out. '}
+        The torques always use the worst case, the arm straight out, whichever pose is drawn. Bigger symbols are heavier joints.
       </p>
     </div>
   );

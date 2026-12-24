@@ -13,13 +13,15 @@ import {
   type PartDrawing,
 } from '../../export/parts';
 import { DXF_HELP } from '../help';
+import { DXF_OPTIONS_EVENT, DXF_OPTIONS_KEY } from '../session';
+import { plainError } from '../plainError';
 import { useStore } from '../store';
 import { NumberField } from './NumberField';
 import { Advanced, Button, Card, FieldRow, Notice, Segmented } from './primitives';
 import { InfoTip } from './InfoTip';
 import '../../styles/export.css';
 
-const STORAGE_KEY = 'cycloid-calc-dxf-options-v1';
+const STORAGE_KEY = DXF_OPTIONS_KEY;
 
 /** Allowances survive a reload (units do not: they follow the app's length unit). */
 function loadOptions(): ExportOptions {
@@ -44,15 +46,27 @@ const PART_BLURB: Record<string, string> = {
   disc: 'Profile, centre bore and inner pin holes',
   discB: 'The second disc: same profile, holes turned half a lobe (180/Zc)',
   housing: 'Outline and outer pin holes',
-  outputPlate: 'Outline and inner standoff screw holes (or pin holes)',
+  outputPlate: 'Outline and inner pin holes',
   cam: 'Shaft hole and offset bearing circle',
-  pins: 'Bushing, bolt and standoff sections',
 };
+
+/** What the pin drawing holds for this gearbox: "18 bushings, 18 bolts and 6 inner standoffs". */
+export function pinSections(g: Pick<GearboxInputs, 'Zp' | 'Zw' | 'outerPin' | 'innerPin'>): string {
+  const inner = `${g.Zw} inner ${g.innerPin.construction === 'standoff' ? 'standoffs' : 'pins'}`;
+  switch (g.outerPin.construction) {
+    case 'boltBushing': return `${g.Zp} bushings, ${g.Zp} bolts and ${inner}`;
+    case 'shoulderBolt': return `${g.Zp} shoulder bolts and ${inner}`;
+    case 'standoff': return `${g.Zp} outer standoffs and ${inner}`;
+    case 'solid': return `${g.Zp} outer pins and ${inner}`;
+    case 'integral': return inner; // the teeth are part of the housing
+  }
+}
 
 /**
  * "Export DXF" card for one gearbox: per-part downloads, an all-parts sheet and the manufacturing allowances.
  * Takes the gearbox inputs as a prop so the Gearbox page and the Design Advisor can both use it.
  *
+ * - `title` heads the card where it stands on its own (the advisor's design); in the inspector the section header does.
  * - `label` appears in file names and on the drawing notes (e.g. "J3"); it defaults to "custom".
  * - `model` is optional: pass an already-built `createGearboxModel(inputs)` to skip rebuilding it.
  * - The profile, inner hole and pin hole clearances are gearbox inputs (Tolerances & backlash, one source of truth):
@@ -62,7 +76,7 @@ export function ExportDxfPanel({
   inputs,
   label = 'custom',
   model,
-  title = 'Export DXF',
+  title,
   onTolerance,
 }: {
   inputs: GearboxInputs;
@@ -78,6 +92,13 @@ export function ExportDxfPanel({
   // follow the app's length unit when it changes
   useEffect(() => {
     setOpts((o) => (o.units === appUnit ? o : { ...o, units: appUnit }));
+  }, [appUnit]);
+
+  // Import JSON replaced the stored options, or Reset cleared them: show what is stored now
+  useEffect(() => {
+    const reload = () => setOpts({ ...loadOptions(), units: appUnit });
+    window.addEventListener(DXF_OPTIONS_EVENT, reload);
+    return () => window.removeEventListener(DXF_OPTIONS_EVENT, reload);
   }, [appUnit]);
 
   const patch = (p: Partial<ExportOptions>) =>
@@ -128,7 +149,7 @@ export function ExportDxfPanel({
       title={title}
       id="export-dxf"
       className="dxf-card"
-      subtitle="Manufacturing files for waterjet, laser or CNC, as ASCII DXF R12: closed polylines and true circles, one layer per part. Labels sit on a NOTES layer you can switch off."
+      subtitle="One drawing per part for a laser cutter, waterjet or CNC machine. Labels are on their own NOTES layer, so you can hide them."
     >
       <div className="dxf-units">
         <span className="dxf-units-label">
@@ -147,12 +168,12 @@ export function ExportDxfPanel({
       {!res.ok && (
         <Notice kind="error" title="Nothing to export yet">
           <ul className="plain-list">
-            {res.errors.slice(0, 4).map((e) => <li key={e}>{u.text(e)}</li>)}
+            {res.errors.slice(0, 4).map((e) => <li key={e}>{u.text(plainError(e))}</li>)}
           </ul>
         </Notice>
       )}
       {hasFieldErrors && res.ok && (
-        <Notice kind="warning" title="Fix the manufacturing allowances first">
+        <Notice kind="warning" title="Fix the clearances below first">
           <ul className="plain-list">
             {Object.values(fieldErrors).slice(0, 4).map((e) => <li key={e}>{e}</li>)}
           </ul>
@@ -162,18 +183,19 @@ export function ExportDxfPanel({
       <ul className="dxf-parts" aria-label="Parts to export">
         {partIds.map((id) => {
           const p = byId(id);
+          // the drawing keeps its full name, "Ring-pin housing plate"; everywhere in the app those are the outer pins
+          const name = id === 'housing' && !integral ? 'Housing plate' : p?.title ?? id;
           return (
             <li key={id} className="dxf-part">
               <div className="dxf-part-text">
-                <strong className="dxf-part-name">{p?.title ?? id}</strong>
+                <strong className="dxf-part-name">{name}</strong>
                 <span className="dxf-part-sub">
-                  {integral && id === 'housing' ? 'Internal teeth with tool fillets, outline and mounting holes'
-                    : integral && id === 'pins' ? 'Inner standoff or pin section (no outer pins)'
+                  {id === 'pins' ? `Cross-sections of ${pinSections(inputs)}`
+                    : integral && id === 'housing' ? 'Internal teeth with tool fillets, outline and mounting holes'
                     : shoulder && id === 'housing' ? 'Shoulder plate (reamed holes) and far plate (tapped), side by side'
-                    : shoulder && id === 'pins' ? 'Shoulder bolt and standoff sections'
                     : standoffRing && id === 'housing' ? (pockets ? 'Two plates alike: standoff pockets with screw clearance holes' : 'Two plates alike: screw clearance holes for the standoffs')
-                    : standoffRing && id === 'pins' ? 'Outer and inner standoff sections' : PART_BLURB[id]}
-                  {p && <span className="dxf-qty"> · make {p.id === 'pins' ? (integral ? String(inputs.Zw) : shoulder || standoffRing ? `${inputs.Zp} + ${inputs.Zw}` : `${inputs.Zp} + ${inputs.Zp} + ${inputs.Zw}`) : shoulder && id === 'housing' ? '1 + 1' : p.quantity}</span>}
+                    : PART_BLURB[id]}
+                  {p && id !== 'pins' && <>. Make {shoulder && id === 'housing' ? '1 + 1' : p.quantity}</>}.
                 </span>
               </div>
               <Button
@@ -182,7 +204,7 @@ export function ExportDxfPanel({
                 icon="download"
                 disabled={disabled}
                 onClick={() => download(id)}
-                aria-label={`Download ${p?.title ?? id} as DXF`}
+                aria-label={`Download ${name} as DXF`}
               >
                 DXF
               </Button>
@@ -200,12 +222,11 @@ export function ExportDxfPanel({
         </li>
       </ul>
 
-      {res.ok && info && (
+      {res.ok && info && second && (
         <p className="dxf-facts">
-          Disc outline: {info.pointCount} points ({info.pointsPerLobe} per lobe), chord error {u.fu('length', info.chordError, { dp: 3 })}, offset {u.fu('length', info.profileOffset, { dp: u.prefs.length === 'in' ? 2 : 3 })} from the pin-centre path.
-          {second && (second.copy
-            ? ` Two discs: the second is a copy of the first, turned ${parseFloat((second.turnDeg ?? 0).toFixed(3))}° (${second.turnPitches} hole pitch${second.turnPitches === 1 ? '' : 'es'}) on assembly.`
-            : ` Two discs: the second cannot be a copy of the first with ${inputs.Zw} inner pins and ${inputs.Zp - 1} lobes, so disc B has its holes turned ${parseFloat(second.holeOffsetDeg.toFixed(3))}° (half a lobe).`)}
+          {second.copy
+            ? `Cut the disc twice. On assembly, turn the second one by ${parseFloat((second.turnDeg ?? 0).toFixed(3))}° (${second.turnPitches} hole pitch${second.turnPitches === 1 ? '' : 'es'}).`
+            : `The second disc is not a copy of the first: with ${inputs.Zw} inner pins and ${inputs.Zp - 1} lobes, disc B has its holes turned by ${parseFloat(second.holeOffsetDeg.toFixed(3))}° (half a lobe).`}
         </p>
       )}
 
@@ -217,7 +238,13 @@ export function ExportDxfPanel({
         </Notice>
       )}
 
-      <Advanced label={`Manufacturing allowances${modified ? ' (changed)' : ''}`}>
+      <Advanced label={`Clearances and outline detail${modified ? ' (changed)' : ''}`} remember="dxf.options">
+        {res.ok && info && (
+          <p className="section-note">
+            The disc outline has {info.pointCount} points ({info.pointsPerLobe} per lobe), which keeps it within {u.fu('length', info.chordError, { dp: 3 })} of the true curve.
+            It is offset {u.fu('length', info.profileOffset, { dp: u.prefs.length === 'in' ? 2 : 3 })} from the path of the pin centres. The files are ASCII DXF R12 with closed polylines and true circles, one layer per part.
+          </p>
+        )}
         <NumberField
           label="Profile clearance"
           symbol="c"

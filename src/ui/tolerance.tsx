@@ -140,7 +140,7 @@ export function ToleranceProvider({ children }: { children: ReactNode }) {
         if (cur.fitMode !== 'statistical' || statFitKey(g, cur) !== key) return g;
         if (Math.abs(cur.profileClearance - applied.p) > 1e-9 || Math.abs(cur.innerHoleClearance - applied.i) > 1e-9) return g;
         return withTolerance(g, { profileClearance: f.profileClearance, innerHoleClearance: f.innerHoleClearance });
-      });
+      }, true);
     });
   }, [updateGearbox]);
   useEffect(() => () => { for (const j of Object.values(fitJobs.current)) j.cancel(); }, []);

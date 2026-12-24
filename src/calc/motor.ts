@@ -340,7 +340,7 @@ export function recommendRatio(
         fixes.push(`a joint speed of at most ${sig((maxRpm as number) * RPM_TO_DEGPS / rNeed)} deg/s (at ${rNeed}:1)`);
       }
       if (torqueHelps) fixes.push('a lower service factor or torque');
-      if (wideOutside) fixes.push(`${ratioLabel(rec.wideZp as number)}, outside ${rangeName} (the Gearbox page can check it)`);
+      if (wideOutside) fixes.push(`${ratioLabel(rec.wideZp as number)}, outside ${rangeName} (you can type it under Gearbox design)`);
       if (!fixes.length) fixes.push('a stronger and faster motor');
       why.push(`Options: ${fixes.join('; ')}.`);
       rec.headline = 'No ratio fits torque and speed';
@@ -352,7 +352,7 @@ export function recommendRatio(
       rec.infeasibleBy = 'range';
       why.push(`Not possible within ${rangeName}: it needs ${r1(ratioMin)}:1, above ${rHi}:1 (Zp ${range.max}). Use a stronger motor or add a belt or gear reduction before the cycloidal stage.`);
       if (wideOutside) {
-        why.push(`Outside ${rangeName}, a single stage of ${ratioLabel(rec.wideZp as number)} would carry it; the Gearbox page can check it, the Design Advisor does not search it.`);
+        why.push(`Outside ${rangeName}, a single stage of ${ratioLabel(rec.wideZp as number)} would carry it. You can type it under Gearbox design, but the Design Advisor does not search it.`);
       }
       rec.headline = `Needs ${r1(ratioMin)}:1, above ${rHi}:1 (Zp ${range.max})`;
       rec.reasons = why;
@@ -382,10 +382,10 @@ export function recommendRatio(
       why.push(`Full motor speed gives ${sig(rec.outputSpeed_degps)} deg/s (${sig(rec.outputSpeed_rpm as number)} rpm) at the joint.`);
     }
     if (wideOutside && (rec.wideZp as number) < Zp) {
-      why.push(`A ${ratioLabel(rec.wideZp as number)} stage would also carry it, but it lies outside ${rangeName}, which the recommendation keeps to (the Gearbox page can still check it).`);
+      why.push(`A ${ratioLabel(rec.wideZp as number)} stage would also carry it, but it lies outside ${rangeName}, which the recommendation keeps to (you can still type it under Gearbox design).`);
     }
     if (!rec.inAdvisorRange) {
-      why.push(`Zp ${Zp} is outside the Design Advisor’s search range (Zp ${adv.min} to ${adv.max}). The Gearbox page can still check it.`);
+      why.push(`Zp ${Zp} is outside the Design Advisor’s search range (Zp ${adv.min} to ${adv.max}). You can still type it under Gearbox design.`);
     }
     if (!rec.singleStageSensible) {
       why.push(`${ratio}:1 is more than a single cycloidal stage sensibly gives (about ${SINGLE_STAGE_SENSIBLE_RATIO}:1): expect lower efficiency and heavy pin loads.`);
