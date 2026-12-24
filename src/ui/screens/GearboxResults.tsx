@@ -1,13 +1,15 @@
 import { GREEN_LIMIT, POLYMER_WARNING_LINES, type Check, type Fix, type FixReport, type GearboxResult, type InnerPinSupport } from '../../calc';
 import { FixLine } from '../components/FixChips';
+import { OnceButton } from '../components/OnceButton';
 import { InfoTip } from '../components/InfoTip';
 import { HELP } from '../help';
 import { patchMotor } from '../motorUi';
 import { CUSTOM, type Slot } from '../session';
-import { fixResultText } from '../fixes';
+import { fixResultText, fixesGearbox } from '../fixes';
 import { Button, Card, DataTable, Notice, STATUS_WORD, StatusChip, UtilBar, verdictKind, type StatusKind } from '../components/primitives';
 import { checkLimit, checkValue, fixed, hours, num, util, DASH } from '../format';
-import { PLAIN, verdictHeadline } from '../plain';
+import { PLAIN, checkTitle, fixPhrase, verdictHeadline } from '../plain';
+import { isOneValue, plainError } from '../plainError';
 import { useStore } from '../store';
 
 // ---------------------------------------------------------------------------
@@ -21,20 +23,23 @@ export interface FixesView {
   onApply?: (f: Fix) => void;
 }
 
-/** The TO FIX sentence: the real top fixes when the search has run, else the generic advice. */
+/** The "To fix it" sentence of the gearbox: the real top fixes when the search has run, else the generic advice. */
 export function toFixText(r: GearboxResult, fx: FixesView | undefined, text: (s: string) => string): string {
   const generic = r.governing ? PLAIN[r.governing.id].fix : '';
   const rep = fx?.report;
   if (!rep) return fx?.pending ? `${generic} Looking for the smallest single changes that fix it…` : generic;
-  const pass = rep.fixes.filter((f) => f.passesTarget).slice(0, 3);
+  // the checks are the gearbox's: with a motor that falls short, these changes do not help the motor
+  const whom = (rep.motorUtil ?? 0) > 1 ? ' for the gearbox' : '';
+  const pass = rep.fixes.filter(fixesGearbox).slice(0, 3);
   if (pass.length) {
-    const list = pass.map((f) => text(f.short) + (f.sideEffects[0] ? ` (${text(f.sideEffects[0])})` : '')).join('; ');
-    return `Any one of these fixes it on its own: ${list}. The fields are highlighted under Gearbox design.`;
+    const list = pass.map((f) => text(fixPhrase(f)));
+    const any = list.length > 1 ? `Any one of these is enough${whom}: ${list.slice(0, -1).join('; ')}; or ${list[list.length - 1]}` : `One change is enough${whom}: ${list[0]}`;
+    return `${any}. The fields are marked in Gearbox design.`;
   }
   const help = rep.fixes.slice(0, 3);
   if (help.length) {
-    const list = help.map((f) => `${text(f.short)} (${fixResultText(f)})`).join('; ');
-    return `No single change gets every check to ${GREEN_LIMIT.toFixed(2)}. The ones that help most: ${list}. Combine two of them, or run the Design Advisor.`;
+    const list = help.map((f) => `${text(fixPhrase(f))}, down to ${fixResultText(f)}`).join('; ');
+    return `No single change gets every check to ${util(GREEN_LIMIT)}. The ones that help most: ${list}. Combine two of them, or let the Design Advisor find a design.`;
   }
   return `${generic} No single change helps; try the Design Advisor.`;
 }
@@ -45,17 +50,10 @@ export function VerdictBanner({ r, fixes }: { r: GearboxResult; fixes?: FixesVie
   const head = verdictHeadline(r);
   return (
     <div className={`verdict verdict-${kind}`} role="status" aria-live="polite">
-      <div className="verdict-head">
-        <StatusChip kind={kind}>{r.verdict === 'invalid' ? 'INVALID' : STATUS_WORD[kind]}</StatusChip>
-        {r.governing && (
-          <span className="verdict-util">
-            MAX UTILIZATION <strong>{util(r.maxUtilization)}</strong>
-          </span>
-        )}
-      </div>
+      <StatusChip kind={kind}>{r.verdict === 'invalid' ? 'Check the inputs' : STATUS_WORD[kind]}</StatusChip>
       <p className="verdict-text">{head.text}</p>
       {r.governing && r.verdict !== 'pass' && (
-        <p className="verdict-fix"><span className="verdict-fix-tag">TO FIX</span> {toFixText(r, fixes, u.text)}</p>
+        <p className="verdict-fix"><strong className="verdict-fix-tag">To fix it:</strong> {toFixText(r, fixes, u.text)}</p>
       )}
     </div>
   );
@@ -66,9 +64,11 @@ export function InvalidCard({ r }: { r: GearboxResult }) {
   return (
     <Notice kind="error" title="These inputs cannot be computed yet">
       <ul className="plain-list">
-        {r.errors.slice(0, 5).map((e) => <li key={e}>{u.text(e)}</li>)}
+        {r.errors.slice(0, 5).map((e) => <li key={e}>{u.text(plainError(e))}</li>)}
       </ul>
-      <p>Usually that means a larger pin circle diameter, a smaller eccentricity, or smaller pins. Your other values are kept.</p>
+      {r.errors.some((e) => !isOneValue(e)) && (
+        <p>Usually that means a larger pin circle diameter, a smaller eccentricity, or smaller pins. Your other values are kept.</p>
+      )}
     </Notice>
   );
 }
@@ -88,13 +88,13 @@ export function KeyData({ r, discs }: { r: GearboxResult; discs: number }) {
           { label: 'Gear ratio', value: `${num(d.ratio, 0)}:1`, note: `Zp ${num(d.ratio + 1, 0)}, ${num(d.Zc, 0)} lobes` },
           { label: 'K1 (eccentricity ratio)', value: fixed(d.K1, 3), flag: k1Ok ? 'ok' : 'marginal', note: k1Ok ? 'usual 0.40 to 0.85' : 'outside 0.40 to 0.85' },
           { label: 'Inner pin circle radius, Rw', value: u.fu('length', d.Rw, { dp: 1 }), note: d.RwIsOverride ? 'overridden' : 'automatic' },
-          { label: 'Housing outside diameter', value: u.fu('length', d.housingOD, { dp: 1 }), note: d.integral ? '2·R_h + 2·wall (machined ring)' : 'D + 2·rr + 2·wall' },
+          { label: 'Housing outside diameter', value: u.fu('length', d.housingOD, { dp: 1 }), note: d.integral ? 'ring root circle and walls' : 'pin circle, pins and walls' },
           ...(d.integral ? [
             { label: 'Ring root diameter, 2·R_h', value: u.fu('length', 2 * d.integral.Rh, { dp: 2 }), note: `disc reach + ${u.fu('length', d.integral.rootClearance, { dp: 2 })} clearance` },
             { label: 'Tooth height / base width', value: `${u.fu('length', d.integral.toothHeight, { dp: 2 })} / ${u.fu('length', d.integral.baseChord, { dp: 2 })}`, note: 'from the root circle' },
             { label: 'Largest end-mill radius', value: u.fu('length', d.integral.maxToolRadius, { dp: 2 }), note: 'keeps 0.05 mm from the disc' },
           ] : []),
-          { label: d.integral ? 'Peak ring tooth force' : 'Peak ring pin force', value: u.fu('force', r.loads.FRingPeak, { dp: 0 }), note: 'at design torque' },
+          { label: d.integral ? 'Peak ring tooth force' : 'Peak outer pin force', value: u.fu('force', r.loads.FRingPeak, { dp: 0 }), note: 'at design torque' },
           { label: 'Peak inner pin force', value: u.fu('force', r.loads.FInnerPeak, { dp: 0 }), note: 'at design torque' },
           { label: 'Peak eccentric bearing load', value: u.fu('force', r.loads.bearingPeak, { dp: 0 }), note: 'limit is the static rating C0' },
           { label: 'Bearing life, L10h', value: hours(r.loads.L10h), note: `at ${u.fu('force', r.loads.bearingWorking, { dp: 0 })} working load` },
@@ -147,9 +147,9 @@ export function IntegralCard({ slot, kind = 'integral' }: { slot: Slot | null; k
             <>
               {' '}It is {eta != null ? eta.toFixed(2) : '—'} now.{' '}
               {eta !== INTEGRAL_ETA && (
-                <Button size="sm" variant="secondary" onClick={() => updateArm((a) => patchMotor(a, joint!.id, { efficiency: INTEGRAL_ETA }))}>
+                <OnceButton size="sm" variant="secondary" onClick={() => updateArm((a) => patchMotor(a, joint!.id, { efficiency: INTEGRAL_ETA }))}>
                   Set η {INTEGRAL_ETA}
-                </Button>
+                </OnceButton>
               )}
             </>
           ) : ' Enter a motor under Motor & ratio to use it.'}
@@ -214,15 +214,17 @@ const CHECK_HELP: Partial<Record<Check['id'], (typeof HELP)[string]>> = {
 };
 
 /**
- * Every check as one block: name and status on top, then value against limit with the utilization bar, then the basis
- * (how the limit is derived) and, for a check over the green limit, the fix line. Reads well from a 300 px phone to a
- * wide inspector, and the governing check is marked in text as well as by its background.
+ * Every check as one block: name and status on top, then value against limit with the utilization bar, the fix line of a
+ * check over the green limit and, when switched on, how the limit is worked out. Reads well from a 300 px phone to a wide
+ * inspector, and the governing check is marked in text as well as by its background.
  */
-export function CheckCards({ r, fixes }: { r: GearboxResult; compact?: boolean; fixes?: FixesView }) {
-  const { u } = useStore();
+export function CheckCards({ r, fixes }: { r: GearboxResult; fixes?: FixesView }) {
+  const { u, state, patchWb } = useStore();
+  const formulas = state.wb.formulas;
   return (
-    <Card title="Checks">
-      <p className="card-sub">Utilization is value ÷ limit (or limit ÷ value for minimums). Pass up to 0.85, marginal up to 1.00, fail above. Bars end at 1.2; ticks mark 0.85 and 1.00.</p>
+    <Card title={`All ${r.checks.length} checks`}
+      actions={<Button size="sm" variant="ghost" onClick={() => patchWb({ formulas: !formulas })}>{formulas ? 'Hide the formulas' : 'Show the formulas'}</Button>}>
+      <p className="card-sub">Each bar shows how much of its limit a part uses. The two ticks mark 85%, where it gets near, and 100%, the limit.</p>
       <ul className="check-list">
         {r.checks.map((c) => {
           const kind = c.status as StatusKind;
@@ -235,17 +237,17 @@ export function CheckCards({ r, fixes }: { r: GearboxResult; compact?: boolean; 
           return (
             <li key={c.id} className={`check-item check-${kind}${gov ? ' is-gov' : ''}`}>
               <div className="ci-head">
-                <span className="ci-name">{c.label}{CHECK_HELP[c.id] && <InfoTip help={CHECK_HELP[c.id]!} label={c.label} />}</span>
-                {gov && <span className="gov-tag">GOVERNING</span>}
+                <span className="ci-name">{checkTitle(c)}{CHECK_HELP[c.id] && <InfoTip help={CHECK_HELP[c.id]!} label={checkTitle(c)} />}</span>
+                {gov && <span className="gov-tag" title="The governing check: it uses the most of its limit, so it decides the verdict">Weakest point</span>}
                 <StatusChip kind={kind}>{STATUS_WORD[kind]}</StatusChip>
               </div>
               <div className="ci-vals">
                 <span className="ci-value">{valueText}</span>
                 <span className="ci-limit">{limitText}</span>
-                <UtilBar value={c.utilization} kind={kind} label={`Utilization ${util(c.utilization)}`} />
+                <UtilBar value={c.utilization} kind={kind} label={`${util(c.utilization)} of its limit`} />
                 <span className="util-num" aria-hidden="true">{util(c.utilization)}</span>
               </div>
-              <p className="ci-basis">{u.text(note)}</p>
+              {formulas && <p className="ci-basis"><b>{c.label}.</b> {note.charAt(0).toUpperCase() + u.text(note).slice(1)}</p>}
               {showFix && (
                 <div className="ci-fix">
                   {entry && fixes.report && fixes.onApply
@@ -259,7 +261,7 @@ export function CheckCards({ r, fixes }: { r: GearboxResult; compact?: boolean; 
       </ul>
       {r.warnings.length > 0 && (
         <ul className="plain-list warn-list">
-          {r.warnings.map((w) => <li key={w}>{u.text(w)}</li>)}
+          {r.warnings.map((w) => <li key={w}>{u.text(plainError(w))}</li>)}
         </ul>
       )}
     </Card>

@@ -42,6 +42,7 @@ import {
   writeDxfOptions,
   slotExists,
   undoEntryFor,
+  waitsForArm,
   clearSavedSession,
   type AdvisorUiOptions,
   type Session,
@@ -50,7 +51,8 @@ import {
   type UndoEntry,
   CUSTOM,
 } from './session';
-import type { SectionId, StageTab, WorkbenchState } from './workbench/wbState';
+import { MORE_SECTIONS, type SectionId, type StageTab, type WorkbenchState } from './workbench/wbState';
+import { nextStep, record, redo, startTimeline, undo, type Timeline } from './history';
 import { toEngineLocks, type AdvisorLockState } from './advisorLocks';
 import { ratioPlanFor } from './motorUi';
 import { makeU, type U, type UnitPrefs } from './units';
@@ -74,7 +76,8 @@ type Action =
   | { type: 'useArm'; joint: string; value: boolean }
   | { type: 'advisorOpts'; patch: Partial<AdvisorUiOptions> }
   | { type: 'locks'; slot: Slot; fn: (l: AdvisorLockState) => AdvisorLockState }
-  | { type: 'hint'; key: string }
+  /** A hint has been seen or a guide step done (`seen: false` forgets it, so it shows again) */
+  | { type: 'hint'; key: string; seen?: boolean }
   | { type: 'replace'; session: Session }
   | { type: 'reset' };
 
@@ -84,7 +87,9 @@ export function sessionReducer(s: Session, a: Action): Session {
     case 'wb': {
       const keys = Object.keys(a.patch) as (keyof WorkbenchState)[];
       if (keys.every((k) => s.wb[k] === a.patch[k])) return s;
-      return { ...s, wb: { ...s.wb, ...a.patch } };
+      // a view the user picks stays: there is nothing to go back to any more
+      const backTo = a.patch.stage ? null : s.wb.backTo;
+      return { ...s, wb: { ...s.wb, backTo, ...a.patch } };
     }
     case 'wbSelect': {
       const isJoint = s.arm.joints.some((j) => j.id === a.sel);
@@ -92,10 +97,17 @@ export function sessionReducer(s: Session, a: Action): Session {
       const cyc = a.sel === CUSTOM || s.arm.joints.some((j) => j.id === a.sel && j.drive === 'cycloidal');
       const selected = cyc ? a.sel : s.selected;
       if (s.wb.sel === a.sel && s.selected === selected) return s;
-      return { ...s, selected, wb: { ...s.wb, sel: a.sel } };
+      const wb = { ...s.wb, sel: a.sel };
+      if (a.sel === CUSTOM && (wb.stage === '3d' || wb.stage === 'schematic')) { wb.backTo = wb.stage; wb.stage = 'disc'; }
+      else if (a.sel !== CUSTOM && wb.backTo) { if (wb.stage === 'disc') wb.stage = wb.backTo; wb.backTo = null; }
+      return { ...s, selected, wb };
     }
-    case 'wbOpen':
-      return !!s.wb.open[a.id] === a.open ? s : { ...s, wb: { ...s.wb, open: { ...s.wb.open, [a.id]: a.open } } };
+    case 'wbOpen': {
+      // opening a specialist section also unfolds the group it sits in
+      const more = a.open && MORE_SECTIONS.includes(a.id) ? true : s.wb.more;
+      return !!s.wb.open[a.id] === a.open && more === s.wb.more ? s
+        : { ...s, wb: { ...s.wb, more, open: { ...s.wb.open, [a.id]: a.open } } };
+    }
     case 'theme': return { ...s, theme: a.theme };
     case 'pose': return s.armPose === a.pose ? s : { ...s, armPose: a.pose };
     case 'poseView': return s.poseView === a.value ? s : { ...s, poseView: a.value };
@@ -109,7 +121,12 @@ export function sessionReducer(s: Session, a: Action): Session {
     case 'useArm': return s.arm.joints.some((j) => j.id === a.joint) ? { ...s, useArmLoads: { ...s.useArmLoads, [a.joint]: a.value } } : s;
     case 'advisorOpts': return { ...s, advisor: { ...s.advisor, ...a.patch } };
     case 'locks': return slotExists(s, a.slot) ? { ...s, advisorLocks: { ...s.advisorLocks, [a.slot]: a.fn(locksOf(s, a.slot)) } } : s;
-    case 'hint': return s.hintsSeen[a.key] ? s : { ...s, hintsSeen: { ...s.hintsSeen, [a.key]: true } };
+    case 'hint': {
+      const seen = a.seen ?? true;
+      if (!!s.hintsSeen[a.key] === seen) return s;
+      const { [a.key]: _, ...rest } = s.hintsSeen;
+      return { ...s, hintsSeen: seen ? { ...rest, [a.key]: true } : rest };
+    }
     case 'replace': return a.session;
     case 'reset': {
       const d = defaultSession();
@@ -117,6 +134,17 @@ export function sessionReducer(s: Session, a: Action): Session {
     }
     default: return s;
   }
+}
+
+type Step =
+  /** `auto`: a background job finishing an earlier step, not a step of its own. `name`, `dxf`: see Snapshot in history.ts. */
+  | { type: 'do'; action: Action; at: number; auto?: boolean; name?: string; dxf?: unknown }
+  | { type: 'undo' | 'redo'; dxf: unknown };
+
+/** The session with the designs to go back and forward to (exported for tests) */
+export function timelineReducer(t: Timeline, s: Step): Timeline {
+  if (s.type !== 'do') return s.type === 'undo' ? undo(t, s.dxf) : redo(t, s.dxf);
+  return record(t, sessionReducer(t.now, s.action), s);
 }
 
 // ---------------------------------------------------------------------------
@@ -134,12 +162,16 @@ export interface AdvisorRun {
   usedTarget: number;
 }
 
+/** Tag of the messages about a change of the design, its undo and its redo: only the latest one shows */
+const STEP = 'step';
+
 const idleRun: AdvisorRun = { status: 'idle', slot: null, progress: null, result: null, key: '', usedTarget: 0.85 };
 
 export type ToastKind = 'info' | 'success' | 'error';
 /** A button on a toast (e.g. "Undo"). */
 export interface ToastAction { label: string; run: () => void }
-export interface Toast { id: number; kind: ToastKind; text: string; action?: ToastAction }
+/** `tag`: a new message with the same tag takes the place of the old one */
+export interface Toast { id: number; kind: ToastKind; text: string; action?: ToastAction; tag?: string }
 
 /** Shoulder bolt sizes the advisor searches: inch when lengths show in inches, else metric. */
 export function shoulderSystemFor(units: { length?: string } | undefined): 'metric' | 'inch' {
@@ -182,7 +214,8 @@ interface StoreValue {
   /** The last openSection request, for the inspector to scroll to (n increments on every request) */
   jump: { id: SectionId; n: number } | null;
   updateArm: (fn: (a: ArmInputs) => ArmInputs) => void;
-  updateGearbox: (slot: Slot, fn: (g: GearboxInputs) => GearboxInputs) => void;
+  /** `auto`: a background job finishing an earlier change, so undo treats the two as one */
+  updateGearbox: (slot: Slot, fn: (g: GearboxInputs) => GearboxInputs, auto?: boolean) => void;
   /** Change the advisor lock state of a joint */
   updateLocks: (slot: Slot, fn: (l: AdvisorLockState) => AdvisorLockState) => void;
   storageOk: boolean;
@@ -192,10 +225,18 @@ interface StoreValue {
   runAdvisor: (slot: Slot, change?: (l: AdvisorLockState) => AdvisorLockState) => void;
   cancelAdvisor: () => void;
   toasts: Toast[];
-  notify: (kind: ToastKind, text: string, action?: ToastAction) => void;
+  notify: (kind: ToastKind, text: string, action?: ToastAction, tag?: string) => void;
+  /** What the next undo and redo are about ("the pin circle of J2 shoulder pitch"), or null when there is nothing to undo / redo */
+  canUndo: string | null;
+  canRedo: string | null;
+  /** One step back or forward in the design. Shows the joint it happened to and says what changed. */
+  undo: () => void;
+  redo: () => void;
+  /** Make one change that replaces a lot at once, and show `message` with an Undo button. */
+  undoable: (message: string, change: () => void) => void;
   /**
-   * Change a slot's gearbox inputs as one undoable step (applying a fix, the recommended ratio): shows `message` in a
-   * toast with an Undo button. Only the last change can be undone.
+   * The same for a slot's gearbox inputs (a fix, an advisor design, the recommended ratio). Its Undo button also works
+   * after other values have been changed: it brings back only what this change replaced.
    */
   applyGearboxChange: (slot: Slot, fn: (g: GearboxInputs) => GearboxInputs, message: string) => void;
   /** Undo the last applyGearboxChange (no-op when there is none). */
@@ -242,7 +283,11 @@ function systemPrefersDark(): boolean {
 }
 
 export function StoreProvider({ children }: { children: ReactNode }) {
-  const [state, dispatch] = useReducer(sessionReducer, undefined, loadSession);
+  const [time, send] = useReducer(timelineReducer, undefined, () => startTimeline(loadSession()));
+  const state = time.now;
+  const timeRef = useRef(time);
+  timeRef.current = time;
+  const dispatch = useCallback((action: Action) => send({ type: 'do', action, at: Date.now() }), []);
   const [storageOk, setStorageOk] = useState(true);
   const [sysDark, setSysDark] = useState(systemPrefersDark);
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -289,49 +334,78 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const fromArm = useCallback((slot: Slot) => loadsFromArm(state, slot, arm), [arm, state]);
 
   const dismissToast = useCallback((id: number) => setToasts((t) => t.filter((x) => x.id !== id)), []);
-  const notify = useCallback((kind: ToastKind, text: string, action?: ToastAction) => {
+  // Toasts takes each message away again after a while
+  const notify = useCallback((kind: ToastKind, text: string, action?: ToastAction, tag?: string) => {
     const id = toastId.current++;
-    setToasts((t) => [...t.slice(-2), { id, kind, text, ...(action ? { action } : {}) }]);
-    window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === 'error' || action ? 9000 : 4500);
+    setToasts((t) => [...t.filter((x) => !tag || x.tag !== tag).slice(-2), { id, kind, text, ...(action ? { action } : {}), ...(tag ? { tag } : {}) }]);
   }, []);
 
-  // One-step undo for applied fixes, the recommended ratio and suggested clearances. It reverts only the fields that
-  // change touched (a field edited again since keeps the newer value) and is forgotten on Import and Reset.
-  const undoRef = useRef<(UndoEntry & { n: number }) | null>(null);
-  const undoN = useRef(0);
+  // The Undo button on the message of an applied fix, advisor design, recommended ratio or clearance. It reverts only the
+  // fields that change touched (a field edited again since keeps the newer value).
+  const undoRef = useRef<(UndoEntry & { id: number; step: number }) | null>(null);
+  const undoId = useRef(0);
   const forgetUndo = useCallback(() => {
     undoRef.current = null;
     setToasts((t) => t.filter((x) => !x.action));
   }, []);
+  // one step back or forward: the design changes, the view stays, and the joint it happened to is shown
+  const travel = useCallback((kind: 'undo' | 'redo') => {
+    const t = timeRef.current;
+    const what = nextStep(t, kind);
+    const to = kind === 'undo' ? t.past[t.past.length - 1] : t.future[0];
+    if (!what || !to) return;
+    send({ type: kind, dxf: storedDxfOptions() });
+    if ('dxf' in to) writeDxfOptions((to.dxf ?? null) as Parameters<typeof writeDxfOptions>[0]);
+    forgetUndo();
+    if (what.item && what.item !== t.now.wb.sel) dispatch({ type: 'wbSelect', sel: what.item });
+    notify('info', `${kind === 'undo' ? 'Undone' : 'Redone'}: ${what.text}.`, undefined, STEP);
+  }, [dispatch, forgetUndo, notify]);
+  const undoStep = useCallback(() => travel('undo'), [travel]);
+  const redoStep = useCallback(() => travel('redo'), [travel]);
+  const undoable = useCallback((message: string, change: () => void) => {
+    const step = timeRef.current.n + 1;
+    change();
+    notify('success', message, {
+      label: 'Undo',
+      run: () => {
+        const n = timeRef.current.n;
+        if (n === step) travel('undo');
+        else notify('info', n < step ? 'Nothing to undo.' : 'You changed more since then. The Undo button at the top goes back one step at a time.', undefined, STEP);
+      },
+    }, STEP);
+  }, [notify, travel]);
+
   const undoLast = useCallback(() => {
     const u = undoRef.current;
     if (!u) return;
     forgetUndo();
+    // nothing else changed since: a step back, so that it can be redone
+    if (timeRef.current.n === u.step) { travel('undo'); return; }
     const s = stateRef.current;
     if (!slotExists(s, u.slot)) {
-      notify('info', 'Nothing to undo: that joint has been removed.');
+      notify('info', 'Nothing to undo: that joint has been removed.', undefined, STEP);
       return;
     }
     const r = revertUndo(gearboxOf(s, u.slot), u);
     if (!r.reverted.length) {
-      notify('info', 'Nothing to undo: those values have been changed again since.');
+      notify('info', 'Nothing to undo: those values have been changed again since.', undefined, STEP);
       return;
     }
     dispatch({ type: 'gearbox', slot: u.slot, fn: (g) => revertUndo(g, u).next });
-    notify('info', r.kept.length ? 'Undone, except the values you changed again since.' : 'Undone: the previous values are back.');
-  }, [notify, forgetUndo]);
+    notify('info', r.kept.length ? 'Undone, except the values you changed again since.' : 'Undone: the previous values are back.', undefined, STEP);
+  }, [dispatch, notify, forgetUndo, travel]);
   const applyGearboxChange = useCallback((slot: Slot, fn: (g: GearboxInputs) => GearboxInputs, message: string) => {
     const s = stateRef.current;
     if (!slotExists(s, slot)) return;
     const before = gearboxOf(s, slot);
-    const n = ++undoN.current;
-    undoRef.current = { ...undoEntryFor(slot, before, fn(before)), n };
+    const id = ++undoId.current;
+    undoRef.current = { ...undoEntryFor(slot, before, fn(before)), id, step: timeRef.current.n + 1 };
     dispatch({ type: 'gearbox', slot, fn });
     notify('success', message, {
       label: 'Undo',
-      run: () => { if (undoRef.current?.n === n) undoLast(); },
-    });
-  }, [notify, undoLast]);
+      run: () => { if (undoRef.current?.id === id) undoLast(); },
+    }, STEP);
+  }, [dispatch, notify, undoLast]);
 
   const [jump, setJump] = useState<{ id: SectionId; n: number } | null>(null);
   // keyed by joint id: a null-prototype map, so no id ever reads an Object.prototype member
@@ -345,23 +419,24 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     epochRef.current += 1;
     setEpoch(epochRef.current);
   }, []);
-  const select = useCallback((slot: Slot) => dispatch({ type: 'wbSelect', sel: slot }), []);
-  const selectItem = useCallback((sel: string) => dispatch({ type: 'wbSelect', sel }), []);
-  const setStage = useCallback((stage: StageTab) => dispatch({ type: 'wb', patch: { stage } }), []);
-  const patchWb = useCallback((patch: Partial<WorkbenchState>) => dispatch({ type: 'wb', patch }), []);
-  const setSectionOpen = useCallback((id: SectionId, open: boolean) => dispatch({ type: 'wbOpen', id, open }), []);
+  const select = useCallback((slot: Slot) => dispatch({ type: 'wbSelect', sel: slot }), [dispatch]);
+  const selectItem = useCallback((sel: string) => dispatch({ type: 'wbSelect', sel }), [dispatch]);
+  const setStage = useCallback((stage: StageTab) => dispatch({ type: 'wb', patch: { stage } }), [dispatch]);
+  const patchWb = useCallback((patch: Partial<WorkbenchState>) => dispatch({ type: 'wb', patch }), [dispatch]);
+  const setSectionOpen = useCallback((id: SectionId, open: boolean) => dispatch({ type: 'wbOpen', id, open }), [dispatch]);
   const openSection = useCallback((id: SectionId, sel?: string) => {
     if (sel) dispatch({ type: 'wbSelect', sel });
     dispatch({ type: 'wbOpen', id, open: true });
     dispatch({ type: 'wb', patch: { mobile: 'details' } });
     setJump((j) => ({ id, n: (j?.n ?? 0) + 1 }));
+  }, [dispatch]);
+  const updateArm = useCallback((fn: (a: ArmInputs) => ArmInputs) => dispatch({ type: 'arm', fn }), [dispatch]);
+  const updateGearbox = useCallback((slot: Slot, fn: (g: GearboxInputs) => GearboxInputs, auto?: boolean) => {
+    send({ type: 'do', action: { type: 'gearbox', slot, fn }, at: Date.now(), ...(auto ? { auto } : {}) });
   }, []);
-  const updateArm = useCallback((fn: (a: ArmInputs) => ArmInputs) => dispatch({ type: 'arm', fn }), []);
-  const updateGearbox = useCallback(
-    (slot: Slot, fn: (g: GearboxInputs) => GearboxInputs) => dispatch({ type: 'gearbox', slot, fn }), []);
 
   const updateLocks = useCallback(
-    (slot: Slot, fn: (l: AdvisorLockState) => AdvisorLockState) => dispatch({ type: 'locks', slot, fn }), []);
+    (slot: Slot, fn: (l: AdvisorLockState) => AdvisorLockState) => dispatch({ type: 'locks', slot, fn }), [dispatch]);
 
   const cancelAdvisor = useCallback(() => {
     jobRef.current?.cancel();
@@ -372,8 +447,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const runAdvisor = useCallback((slot: Slot, change?: (l: AdvisorLockState) => AdvisorLockState) => {
     const s = stateRef.current;
     if (!slotExists(s, slot)) return;
+    const armNow = computeArmResult(s.arm);
+    if (waitsForArm(s, slot, armNow)) return; // the panel says which value of the arm to fix first
     jobRef.current?.cancel();
-    const inputs = effectiveInputs(s, slot, computeArmResult(s.arm));
+    const inputs = effectiveInputs(s, slot, armNow);
     const o = s.advisor;
     // out-of-range search limits show an inline error; the run uses what a reload would give back
     const oc = clampAdvisorOptions(o);
@@ -401,7 +478,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
       setAdvisorRun({ status: 'done', slot, progress: null, result: res, key, usedTarget: oc.target });
     });
-  }, []);
+  }, [dispatch]);
 
   useEffect(() => () => { jobRef.current?.cancel(); }, []);
 
@@ -450,35 +527,38 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     jobRef.current = null;
     forgetUndo();
     newEpoch();
-    dispatch({ type: 'replace', session: out.session });
-    // a file that carries DXF settings brings them along; an older file without them leaves the current ones
-    if (out.dxfOptions) writeDxfOptions(out.dxfOptions);
+    const done = out.issues.length ? `Imported, but some values need attention. ${out.issues.slice(0, 2).join(' ')}` : 'Session imported.';
+    undoable(done, () => {
+      // a file that carries DXF settings brings them along; an older file without them leaves the current ones
+      send({ type: 'do', action: { type: 'replace', session: out.session }, at: Date.now(), name: 'the import', ...(out.dxfOptions ? { dxf: storedDxfOptions() } : {}) });
+      if (out.dxfOptions) writeDxfOptions(out.dxfOptions);
+    });
     setAdvisorRun(idleRun);
     setSolverMemo(emptyMemo());
-    if (out.issues.length) {
-      notify('info', `Imported, but some values need attention. ${out.issues.slice(0, 2).join(' ')}`);
-    } else notify('success', 'Session imported.');
-  }, [notify, forgetUndo, newEpoch]);
+  }, [notify, undoable, forgetUndo, newEpoch]);
 
   const resetAll = useCallback(() => {
     jobRef.current?.cancel();
     jobRef.current = null;
     forgetUndo();
     newEpoch();
-    dispatch({ type: 'reset' });
+    undoable('Everything is back to the default values.', () => {
+      send({ type: 'do', action: { type: 'reset' }, at: Date.now(), name: 'the reset', dxf: storedDxfOptions() });
+      clearSavedSession();
+      writeDxfOptions(null);
+    });
     setAdvisorRun(idleRun);
     setSolverMemo(emptyMemo());
-    clearSavedSession();
-    writeDxfOptions(null);
-    notify('success', 'Everything is back to the default values.');
-  }, [notify, forgetUndo, newEpoch]);
+  }, [undoable, forgetUndo, newEpoch]);
 
+  const canUndo = useMemo(() => nextStep(time, 'undo')?.text ?? null, [time]);
+  const canRedo = useMemo(() => nextStep(time, 'redo')?.text ?? null, [time]);
   const value = useMemo<StoreValue>(() => ({
     state, dispatch, u, arm, effective, fromArm, select, selectItem, setStage, patchWb, setSectionOpen, openSection, jump, solverMemo, rememberSolver,
     updateArm, updateGearbox, updateLocks, storageOk,
     resolvedTheme, advisorRun, runAdvisor, cancelAdvisor, toasts, notify, dismissToast, exportJson,
-    importJson, resetAll, applyGearboxChange, undoLast,
-  }), [applyGearboxChange, undoLast, state, u, arm, effective, fromArm, select, selectItem, setStage, patchWb, setSectionOpen, openSection, jump, solverMemo, rememberSolver,
+    importJson, resetAll, applyGearboxChange, undoLast, undoable, undo: undoStep, redo: redoStep, canUndo, canRedo,
+  }), [applyGearboxChange, undoLast, undoable, undoStep, redoStep, canUndo, canRedo, dispatch, state, u, arm, effective, fromArm, select, selectItem, setStage, patchWb, setSectionOpen, openSection, jump, solverMemo, rememberSolver,
     updateArm, updateGearbox, updateLocks, storageOk, resolvedTheme,
     advisorRun, runAdvisor, cancelAdvisor, toasts, notify, dismissToast, exportJson, importJson, resetAll]);
 

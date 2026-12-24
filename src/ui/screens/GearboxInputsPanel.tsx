@@ -47,18 +47,20 @@ import {
 
 const STANDOFF_MATERIAL_SHORT: Record<StandoffMaterialId, string> = { stainless: 'Stainless', aluminum: 'Aluminum', brass: 'Brass' };
 import { FixBadge, FixChip } from '../components/FixChips';
-import { fixesByField, useApplyFix, useFixes } from '../fixes';
+import { fixIntro, fixesByField, fixesGearbox, useApplyFix, useFixes } from '../fixes';
 import { Advanced, Button, FieldRow, Notice, Section, SelectField, Segmented, Switch } from '../components/primitives';
 import { NumberField } from '../components/NumberField';
 import { InfoTip } from '../components/InfoTip';
+import { refocusSection } from '../components/refocus';
 import { HELP } from '../help';
-import { CUSTOM, armToggle, gearboxOf, presetFor, presetIdFor, type Slot } from '../session';
+import { fieldError, plainError } from '../plainError';
+import { CUSTOM, armToggle, gearboxOf, presetFor, presetIdFor, slotLabel, waitsForArm, type Slot } from '../session';
 import { useStore } from '../store';
 import { useStandoffPockets } from '../tolerance';
 import { inchFraction, type U } from '../units';
 
 // ---------------------------------------------------------------------------
-// Inner pin support (how the far ends of the output pins are held)
+// Inner pin support (how the far ends of the inner pins are held)
 // ---------------------------------------------------------------------------
 
 export const INNER_PIN_SUPPORT_OPTIONS: Record<InnerPinSupport, { label: string; tip: string }> = {
@@ -175,15 +177,15 @@ function MaterialPicker({
         onChange={pick}
         options={options}
         help={help}
-        note={lib ? lib.note : id === SPEC_STEEL_ID ? 'E 200 GPa, ν 0.30: the SPEC contact pair (E* = 57,259 MPa on 6061-T6).' : 'Edited values. Pick a material to reset them.'}
+        note={lib ? lib.note : id === SPEC_STEEL_ID ? 'E 200 GPa, ν 0.30. Pressed on 6061-T6, the pair has E* = 57,259 MPa.' : 'Edited values. Pick a material to reset them.'}
         className={fixClass}
         addon={fixChip}
       />
       <Advanced label={`Advanced: ${full ? 'strength and stiffness' : 'contact stiffness'}`} badge={advBadge}>
         {extra}
-        <NumberField label="Young's modulus" symbol="E" quantity="stress" value={value.E} onChange={(v) => set({ E: v ?? 0 })}
+        <NumberField label="Young’s modulus" symbol="E" quantity="stress" value={value.E} onChange={(v) => set({ E: v ?? 0 })}
           defaultValue={reference.E} error={err('E ')} help={HELP.E} step={1000} />
-        <NumberField label="Poisson's ratio" symbol={'ν'} value={value.nu} onChange={(v) => set({ nu: v ?? 0 })}
+        <NumberField label="Poisson’s ratio" symbol={'ν'} value={value.nu} onChange={(v) => set({ nu: v ?? 0 })}
           defaultValue={reference.nu} error={err('Poisson')} help={HELP.nu} step={0.01} />
         {full && (
           <>
@@ -230,7 +232,7 @@ function MaterialPicker({
  * Loads section, so its typed torques stay in 'design'. 'all' (default) is the whole panel.
  */
 export function GearboxInputsPanel({ slot, eff, result, part = 'all' }: { slot: Slot; eff: GearboxInputs; result: GearboxResult; part?: 'all' | 'loads' | 'design' }) {
-  const { state, arm, updateGearbox, dispatch, openSection, fromArm, u } = useStore();
+  const { state, arm, updateGearbox, applyGearboxChange, dispatch, openSection, fromArm, u } = useStore();
   const g = gearboxOf(state, slot);
   const ref = useMemo(() => presetFor(slot, state.presetBase), [slot, state.presetBase]);
   const startedFrom = slot !== CUSTOM && !(JOINT_IDS as readonly string[]).includes(slot) && state.presetBase[slot] ? presetIdFor(slot, state.presetBase) : null;
@@ -244,13 +246,13 @@ export function GearboxInputsPanel({ slot, eff, result, part = 'all' }: { slot: 
   const hl = (...f: FixField[]) => (f.some((x) => byField[x]) ? 'has-fix' : undefined);
   const chip = (f: FixField) => {
     const x = byField[f];
-    return x ? <FixChip fix={x} onApply={(fix) => applyFix(slot, fix)} /> : undefined;
+    return x ? <FixChip fix={x} report={fx.report!} onApply={(fix) => applyFix(slot, fix)} /> : undefined;
   };
   const badgeFor = (...f: FixField[]) => {
     const list = f.map((x) => byField[x]).filter((x): x is Fix => !!x);
-    return list.length ? <FixBadge fixes={list} /> : undefined;
+    return list.length ? <FixBadge fixes={list} report={fx.report} /> : undefined;
   };
-  const insideBadge = (f: FixField) => (fixOf(f) ? <span className="fix-badge is-inside">{fixOf(f)!.passesTarget ? 'fix inside' : 'helps inside'}</span> : undefined);
+  const insideBadge = (f: FixField) => (fixOf(f) ? <span className="fix-badge is-inside">{fixesGearbox(fixOf(f)!) ? 'fix inside' : 'helps inside'}</span> : undefined);
   const pick = (list: string[], ...prefixes: string[]) => list.find((m) => prefixes.some((p) => m.startsWith(p))) ?? null;
   const E = (...p: string[]) => pick(v.errors, ...p);
   const W = (...p: string[]) => pick(v.warnings, ...p);
@@ -331,10 +333,8 @@ export function GearboxInputsPanel({ slot, eff, result, part = 'all' }: { slot: 
         help={HELP.armLoads}
         description={
           toggle
-            ? fromArmNow
-              ? 'T_req and T_des come from the arm model (masses, lengths and α of the joints).'
-              : 'The arm model has an input error, so the typed torques are used for now.'
-            : 'Off: type T_req and T_des yourself.'
+            ? 'The torques come from the arm: its masses, lengths and accelerations.'
+            : 'Off: you type the torques yourself.'
         }
       />
       {toggle && <button type="button" className="linkish" onClick={() => openSection('joint', slot)}>Edit the joint and link</button>}
@@ -348,12 +348,12 @@ export function GearboxInputsPanel({ slot, eff, result, part = 'all' }: { slot: 
         value={fromArmNow ? eff.Treq : g.Treq} disabled={fromArmNow}
         onChange={(x) => set({ Treq: x ?? 0 })} defaultValue={fromArmNow ? undefined : ref.Treq}
         error={fromArmNow ? null : E('T_req ')} help={HELP.Treq} step={0.1}
-        note={fromArmNow && arm_?.treqOverridden ? 'Manual override in Joint & link' : undefined} />
+        note={fromArmNow && arm_?.treqOverridden ? 'You typed this under Joint & link' : undefined} />
       <NumberField label="Design torque" symbol="T_des" quantity="torque"
         value={fromArmNow ? eff.Tdes : g.Tdes} disabled={fromArmNow}
         onChange={(x) => set({ Tdes: x ?? 0 })} defaultValue={fromArmNow ? undefined : ref.Tdes}
         error={fromArmNow ? null : E('T_des ')} warning={fromArmNow ? null : W('T_des ')} help={HELP.Tdes} step={0.1}
-        note={fromArmNow && arm_?.tdesOverridden ? 'Manual override in Joint & link' : undefined} />
+        note={fromArmNow && arm_?.tdesOverridden ? 'You typed this under Joint & link' : undefined} />
     </>
   );
 
@@ -361,7 +361,7 @@ export function GearboxInputsPanel({ slot, eff, result, part = 'all' }: { slot: 
     return (
       <div className="gb-loads">
         {loadSwitch}
-        {torqueFields}
+        {!toggle && torqueFields}
       </div>
     );
   }
@@ -370,55 +370,43 @@ export function GearboxInputsPanel({ slot, eff, result, part = 'all' }: { slot: 
 
   return (
     <div className="panel">
-      <div className="panel-head">
-        <h2 className="panel-title">Inputs</h2>
-        {slot === 'custom' ? (
-          <SelectField
-            inline
-            label="Copy values from"
-            help={HELP.copyFrom}
-            value=""
-            onChange={(val) => {
-              if (val === 'defaults') updateGearbox('custom', () => structuredClone(presetFor('custom')));
-              else if (val) updateGearbox('custom', () => structuredClone(presetFor(val as never)));
-            }}
-            options={[
-              { value: '', label: 'Choose…' },
-              ...JOINT_IDS.map((j) => ({ value: j as string, label: JOINT_PRESET_SPECS[j].label })),
-              { value: 'defaults', label: 'SPEC defaults' },
-            ]}
-          />
-        ) : (
-          <Button size="sm" variant="ghost" onClick={() => updateGearbox(slot, () => structuredClone(ref))}
-            disabled={JSON.stringify(g) === JSON.stringify(ref)} title={`Restore the ${JOINT_PRESET_SPECS[presetIdFor(slot, state.presetBase)].label} preset`}>
-            Reset to preset
-          </Button>
-        )}
-      </div>
+      {slot === 'custom' && (
+        <SelectField
+          inline
+          label="Copy values from"
+          help={HELP.copyFrom}
+          value=""
+          onChange={(val) => {
+            if (val === 'defaults') applyGearboxChange(CUSTOM, () => structuredClone(presetFor(CUSTOM)), 'The Custom gearbox is back to its default values.');
+            else if (val) applyGearboxChange(CUSTOM, () => structuredClone(presetFor(val as never)), `The Custom gearbox is now a copy of the ${JOINT_PRESET_SPECS[val as keyof typeof JOINT_PRESET_SPECS].label} preset.`);
+          }}
+          options={[
+            { value: '', label: 'Choose…' },
+            ...JOINT_IDS.map((j) => ({ value: j as string, label: JOINT_PRESET_SPECS[j].label })),
+            { value: 'defaults', label: 'Default values' },
+          ]}
+        />
+      )}
 
       {startedFrom && (
         <Notice kind="info" title="Started from a preset">
-          This joint was added after the SPEC joints, so its gearbox started from the {JOINT_PRESET_SPECS[startedFrom].label} preset, the one whose
-          working torque is closest to this joint{'’'}s torque. Change anything below, or use Reset to preset to return to it.
+          This is a joint you added, so its gearbox started as a copy of the {JOINT_PRESET_SPECS[startedFrom].label} preset, the one with the closest
+          working torque. Change anything below, or use Reset to preset to return to it.
         </Notice>
       )}
 
       {orphan.length > 0 && (
         <Notice kind="error" title="This geometry cannot be computed">
-          {u.text(orphan[0])}. Adjust the highlighted fields.
+          {u.text(plainError(orphan[0]))} Adjust the highlighted fields.
         </Notice>
       )}
 
       {fx.report && fx.report.fixes.length > 0 && (
-        <p className="fix-intro" role="note">
-          <span className="fix-chip-mark">{fx.report.fixes.some((f) => f.passesTarget) ? 'FIX' : 'HELPS'}</span>{' '}
-          {fx.report.fixes.some((f) => f.passesTarget)
-            ? 'Highlighted fields can fix this design on their own. Click a chip to apply it (you can undo).'
-            : 'No single field gets every check to 0.85; the highlighted ones help the most. Combine two, or run the Design Advisor.'}
-        </p>
+        <p className="fix-intro" role="note">{fixIntro(fx.report)}</p>
       )}
 
-      <Section title="Geometry" badge={badgeFor('Zp', 'Zw', 'D', 'e', 'L', 'discs')} summary={`${u.fu('length', eff.D, { dp: 1, trim: true })} · ${eff.discs} disc${eff.discs > 1 ? 's' : ''}`}>
+      <Section title="Geometry" remember="gb.geometry" badge={badgeFor('Zp', 'Zw', 'D', 'e', 'L', 'discs')}
+        summary={`${u.fu('length', eff.D, { dp: 1, trim: true })} pin circle, ${eff.discs} disc${eff.discs > 1 ? 's' : ''}`}>
         <NumberField label="Outer pins (count)" symbol="Zp" value={g.Zp} onChange={(x) => set({ Zp: x ?? 0 })}
           defaultValue={ref.Zp} error={E('Zp ')} help={HELP.Zp} step={1}
           note={Number.isInteger(g.Zp) && g.Zp >= 8 ? `Ratio ${g.Zp - 1}:1` : undefined} className={hl('Zp')} addon={chip('Zp')} />
@@ -442,7 +430,7 @@ export function GearboxInputsPanel({ slot, eff, result, part = 'all' }: { slot: 
             { value: 'custom', label: 'Custom', disabled: stockMatch != null },
           ]}
         />
-        <FieldRow label="Discs" help={HELP.discs} message={E('discs ') ?? undefined} messageKind={E('discs ') ? 'error' : undefined}
+        <FieldRow label="Discs" help={HELP.discs} message={E('discs ') ? fieldError(E('discs ')!) : undefined} messageKind={E('discs ') ? 'error' : undefined}
           className={hl('discs')} addon={chip('discs')}>
           <Segmented label="Number of discs" value={g.discs} onChange={(n) => set({ discs: n })}
             options={[{ value: 1, label: '1' }, { value: 2, label: '2' }]} />
@@ -454,7 +442,7 @@ export function GearboxInputsPanel({ slot, eff, result, part = 'all' }: { slot: 
             defaultValue={ref.rw} error={E('rw ')} help={HELP.rw} step={0.25} />
           <NumberField label="Centre bore" symbol="Db" quantity="length" value={g.Db} onChange={(x) => set({ Db: x ?? 0 })}
             defaultValue={ref.Db} error={E('Db ')} help={HELP.Db} step={1} />
-          <NumberField label="Minimum ligament" symbol="t_min" quantity="length" value={g.tMin} onChange={(x) => set({ tMin: x ?? 0 })}
+          <NumberField label="Thinnest disc wall allowed" symbol="t_min" quantity="length" value={g.tMin} onChange={(x) => set({ tMin: x ?? 0 })}
             defaultValue={ref.tMin} error={E('t_min ', 'Inner pin circle radius')} help={HELP.tMin} step={0.25} />
           <NumberField label="Axial gap" symbol="gap" quantity="length" value={g.gap} onChange={(x) => set({ gap: x ?? 0 })}
             defaultValue={ref.gap} error={E('gap ')} help={HELP.gap} step={0.1} />
@@ -467,7 +455,7 @@ export function GearboxInputsPanel({ slot, eff, result, part = 'all' }: { slot: 
         </Advanced>
       </Section>
 
-      <Section title="Materials" badge={badgeFor('discMaterial', 'rr', 'rw', 'innerPinSupport', 'outerPin.material', 'outerPin.boltYield', 'innerPin.material', 'outerPin.housingMaterial', 'outerPin.toolRadius', 'outerPin.standoffMaterial')}
+      <Section title="Pins and materials" remember="gb.materials" defaultOpen={false} badge={badgeFor('discMaterial', 'rr', 'rw', 'innerPinSupport', 'outerPin.material', 'outerPin.boltYield', 'innerPin.material', 'outerPin.housingMaterial', 'outerPin.toolRadius', 'outerPin.standoffMaterial')}
         summary={MATERIALS.find((m) => matchesMaterial(m, g.discMaterial))?.name ?? 'Custom disc'}>
         <p className="section-note">{SUPPLIER_DATA_NOTE}</p>
         <h4 className="subgroup-h">Disc</h4>
@@ -720,13 +708,14 @@ export function GearboxInputsPanel({ slot, eff, result, part = 'all' }: { slot: 
       </Section>
 
       <Section title={withTorques ? 'Loads and bearing' : 'Bearing and load factors'} badge={badgeFor('bearing')}
-        summary={withTorques ? `T_req ${torqueFixed(eff.Treq)} · T_des ${torqueFixed(eff.Tdes)} ${u.sym('torque')}` : g.bearing.name}>
+        remember={withTorques ? 'gb.loads' : 'gb.bearing'} defaultOpen={withTorques}
+        summary={withTorques ? `${torqueFixed(eff.Tdes)} ${u.sym('torque')} design torque` : g.bearing.name}>
         {withTorques && loadSwitch}
         {withTorques && torqueFields}
-        {!withTorques && (
+        {!withTorques && !waitsForArm(state, slot, arm) && (
           <p className="section-note">
-            Checked for T_req {u.fu('torque', eff.Treq, { fixed: true })} and T_des {u.fu('torque', eff.Tdes, { fixed: true })}{' '}
-            <button type="button" className="linkish" onClick={() => openSection('loads', slot)}>(Loads section)</button>.
+            Checked for a working torque of {u.fu('torque', eff.Treq, { fixed: true })} and a design torque of {u.fu('torque', eff.Tdes, { fixed: true })}.{' '}
+            <button type="button" className="linkish" onClick={() => openSection('loads', slot)}>Change the loads</button>
           </p>
         )}
         <SelectField
@@ -771,6 +760,15 @@ export function GearboxInputsPanel({ slot, eff, result, part = 'all' }: { slot: 
           </p>
         )}
       </Section>
+      {slot !== CUSTOM && (
+        <div className="form-foot">
+          <Button size="sm" variant="ghost"
+            onClick={(e) => { refocusSection(e.currentTarget); applyGearboxChange(slot, () => structuredClone(ref), `The gearbox of ${slotLabel(state.arm, slot)} is back to its starting values.`); }}
+            disabled={JSON.stringify(g) === JSON.stringify(ref)} title={`Put back the starting values of this gearbox (the ${JOINT_PRESET_SPECS[presetIdFor(slot, state.presetBase)].label} preset)`}>
+            Reset to preset
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

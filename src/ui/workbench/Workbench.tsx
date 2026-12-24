@@ -1,7 +1,7 @@
 // The one-screen workbench (CLAUDE.md Addition 10): left rail "Joints", centre stage, right inspector. Desktop (>= 1100 px):
 // a 100dvh grid where each column scrolls on its own. Narrow: a joint strip under the header and bottom tabs
 // View | Details | Summary.
-import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent as RPointerEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent as RPointerEvent } from 'react';
 import { ErrorBoundary } from '../components/ErrorBoundary';
 import { useStore } from '../store';
 import { DiscThetaProvider } from './discTheta';
@@ -72,10 +72,14 @@ function useHashSync() {
 }
 
 export function Workbench() {
-  const { state, patchWb, dispatch } = useStore();
+  const { state, patchWb } = useStore();
   const wide = useWide();
   useHashSync();
   const wb = state.wb;
+  // another joint starts with its answer on top, not where the last one was scrolled to (a requested section scrolls to
+  // its place a moment later)
+  const details = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => { if (details.current) details.current.scrollTop = 0; }, [wb.sel]);
 
   // prefetch the lazy views once the first screen is up
   useEffect(() => {
@@ -83,12 +87,6 @@ export function Workbench() {
     const t = w.requestIdleCallback ? w.requestIdleCallback(prefetchWorkbench) : window.setTimeout(prefetchWorkbench, 1500);
     return () => { if (!w.requestIdleCallback) window.clearTimeout(t); };
   }, []);
-
-  // the first-visit hint goes away once the user picks something
-  const firstSel = useRef(wb.sel);
-  useEffect(() => {
-    if (wb.sel !== firstSel.current && !state.hintsSeen.workbench) dispatch({ type: 'hint', key: 'workbench' });
-  }, [wb.sel, state.hintsSeen.workbench, dispatch]);
 
   const announce = `Selected ${selectionLabel(state, wb.sel)}`;
 
@@ -103,14 +101,14 @@ export function Workbench() {
             <div className="wb-rail"><ErrorBoundary><Rail /></ErrorBoundary></div>
             <main id="main" className="wb-stage" tabIndex={-1}><Stage /></main>
             <ResizeHandle />
-            <aside className="wb-insp" aria-label="Inspector"><ErrorBoundary key={wb.sel}><Inspector /></ErrorBoundary></aside>
+            <aside className="wb-insp" aria-label="Inspector" ref={details}><ErrorBoundary key={wb.sel}><Inspector /></ErrorBoundary></aside>
           </div>
         ) : (
           <div className="wbn">
             <ErrorBoundary><JointStrip /></ErrorBoundary>
             <main id="main" className="wbn-main" tabIndex={-1}>
-              {wb.mobile === 'view' && <div className="wbn-view"><Stage /></div>}
-              {wb.mobile === 'details' && <div className="wbn-details"><ErrorBoundary key={wb.sel}><Inspector /></ErrorBoundary></div>}
+              {wb.mobile === 'view' && <div className="wbn-view"><Stage narrow /></div>}
+              {wb.mobile === 'details' && <div className="wbn-details" ref={details}><ErrorBoundary key={wb.sel}><Inspector /></ErrorBoundary></div>}
               {wb.mobile === 'summary' && <div className="wbn-summary"><SummaryOnly /></div>}
             </main>
             <BottomTabs value={wb.mobile} onChange={(m) => patchWb(m === 'summary' ? { mobile: m, stage: 'summary' } : m === 'view' && wb.stage === 'summary' ? { mobile: m, stage: '3d' } : { mobile: m })} />

@@ -73,8 +73,8 @@ function* walk(el: El): Generator<El> {
 const cls = (el: El) => (el.attrs.class ?? '').split(/\s+/).filter(Boolean);
 const isAbout = (el: El) => el.tag === 'button' && cls(el).includes('infotip-btn') && /^About \S/.test(el.attrs['aria-label'] ?? '');
 
-/** Containers that hold one setting (or one advisor variable) and its tip. */
-const FIELD_CONTAINERS = ['row', 'lv-row', 'switch-row', 'seg-tip', 'dxf-toggle', 'dxf-units', 'pz-slider', 'insp-title-row', 'theta-controls'];
+/** Containers that hold one setting (or one advisor variable) and its tip. The 3D toolbar's pose and camera share one tip. */
+const FIELD_CONTAINERS = ['row', 'lv-row', 'switch-row', 'seg-tip', 'dxf-toggle', 'dxf-units', 'pz-slider', 'insp-title', 'pz-bar', 'theta-controls'];
 
 /** Everything the user can change: inputs, selects, segmented controls, switches and the advisor's lock buttons. */
 function isControl(el: El): boolean {
@@ -171,8 +171,6 @@ function allLocked(): Session {
 const DXF_ALL_ON = { units: 'mm', profileClearance: 0.1, pointsPerLobe: null, maxChordError: 0.005, discHoleClearance: 0, pinHoleClearance: 0.2,
   shaftDia: 5, bearingBore: null, housingCentreHole: true, housingCentreDia: 10, plateOutlineDia: null, outputCentreHole: true, outputCentreDia: 10 };
 
-const RailScreen = () => createElement(Rail);
-
 const CASES: { name: string; session: () => Session; screen: ComponentType; dxf?: object; min: number }[] = [
   { name: 'J2 inspector, every section open (design, loads, motor, solver, advisor, DXF, disc)', session: withMotors, screen: GearboxScreen, min: 60 },
   { name: 'J2 inspector, DXF with chord error and both centre holes', session: defaultSession, screen: GearboxScreen, dxf: DXF_ALL_ON, min: 60 },
@@ -183,7 +181,6 @@ const CASES: { name: string; session: () => Session; screen: ComponentType; dxf?
   { name: 'Design Advisor with every variable locked to custom values', session: allLocked, screen: AdvisorScreen, min: 20 },
   { name: 'Design Advisor, defaults', session: defaultSession, screen: AdvisorScreen, min: 10 },
   { name: 'Pose Explorer with the All angles popover', session: defaultSession, screen: PoseExplorer, min: 5 },
-  { name: 'Rail add-joint chooser', session: defaultSession, screen: RailScreen, min: 1 },
 ];
 
 describe('every editable control has an info tip', () => {
@@ -208,10 +205,19 @@ describe('every editable control has an info tip', () => {
   it('the new control tips show their own entries', () => {
     const html = render(withMotors(), GearboxScreen);
     for (const label of ['Stock thickness', 'Bolt and bushing size', 'Bushing material', 'Standoff size', 'Standoff material', 'Inner pin support',
-      'Eccentric bearing', 'Loads from arm model', 'Discs', 'Motion type', 'Drive', 'Pose angle', 'Points per lobe', 'Profile clearance']) {
+      'Eccentric bearing', 'Loads from arm model', 'Discs', 'Joint name', 'Joint type', 'Driven by', 'Pose angle', 'Points per lobe', 'Profile clearance']) {
       expect(html, label).toContain(`aria-label="About ${label}"`);
     }
     expect((html.match(/aria-label="About Construction"/g) ?? []).length).toBe(2);
+  });
+
+  it('adding a joint: the arm settings have a type chooser with a tip; the rail has one button that opens a described menu', () => {
+    const arm = render(defaultSession(), ArmScreen);
+    expect(arm).toContain('aria-label="Type of the joint to add"');
+    expect(arm).toContain('aria-label="About Joint type"');
+    const rail = render(defaultSession(), () => createElement(Rail));
+    expect(controlsWithoutHelp(rail).controls).toBe(0); // buttons only, so nothing to explain with a tip
+    expect(rail).toMatch(/<button[^>]*aria-haspopup="menu"[^>]*title="Add a joint at the tip of the arm"[^>]*>\+ Add joint</);
   });
 });
 

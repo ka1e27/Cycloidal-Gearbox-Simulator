@@ -21,9 +21,10 @@ import {
   type JointId,
 } from '../calc';
 import { defaultLockState, normalizeLockState, type AdvisorLockState } from './advisorLocks';
+import { plainError } from './plainError';
 import { METRIC, normalizeUnits, type UnitPrefs } from './units';
 import type { PoseMode } from './viz/armLayout';
-import { ZOOM_MAX, ZOOM_MIN } from './viz/view3d';
+import { VIEW_PRESETS, ZOOM_MAX, ZOOM_MIN } from './viz/view3d';
 import { defaultWorkbench, normalizeWorkbench, workbenchFromStep, type WorkbenchState } from './workbench/wbState';
 
 /** A gearbox slot: the id of a cycloidal joint of the arm (ArmJoint.id), or 'custom'. */
@@ -57,7 +58,10 @@ export interface PoseViewState {
   px: number;
   py: number;
 }
-export const defaultPoseView = (): PoseViewState => ({ angles: {}, az: 0, el: 0, weights: true, zoom: 1, px: 0, py: 0 });
+/** First load: the three-quarter view, so the arm reads as 3D (the weight arrows are in the view's Show menu). */
+export const defaultPoseView = (): PoseViewState => ({ angles: {}, az: VIEW_PRESETS.iso.az, el: VIEW_PRESETS.iso.el, weights: false, zoom: 1, px: 0, py: 0 });
+/** The first-load view of earlier versions (side view, arrows on): saved sessions still on it move to today's once. */
+const OLD_DEFAULT_VIEW = { az: 0, el: 0, weights: true, zoom: 1, px: 0, py: 0 } as const;
 
 /** Safe pose view state from anything. Angles wrapped to (-180, 180], camera clamped. */
 export function normalizePoseView(raw: unknown): PoseViewState {
@@ -174,11 +178,11 @@ export const ADVISOR_OPTION_LIMITS = {
 type AdvisorLimitKey = keyof typeof ADVISOR_OPTION_LIMITS;
 
 const ADVISOR_OPTION_TEXT: Record<AdvisorLimitKey, { name: string; unit: string }> = {
-  target: { name: 'Target utilization', unit: '' },
-  Dmin: { name: 'D min', unit: ' mm' },
-  Dmax: { name: 'D max', unit: ' mm' },
-  minPinClearance: { name: 'Minimum gap between outer pins', unit: ' mm' },
-  altWindowMm: { name: 'Alternatives search window', unit: ' mm' },
+  target: { name: 'The highest load allowed', unit: '' },
+  Dmin: { name: 'The smallest pin circle', unit: ' mm' },
+  Dmax: { name: 'The largest pin circle', unit: ' mm' },
+  minPinClearance: { name: 'The minimum gap between outer pins', unit: ' mm' },
+  altWindowMm: { name: 'The alternatives search window', unit: ' mm' },
 };
 
 /** Inline messages for advisor options outside their range (lengths written in mm, so the unit switch converts them). */
@@ -501,6 +505,25 @@ function migrateTrialsOnce(s: Session): Session {
   }
 }
 
+/** Set once a session still on the old first-load 3D view (side view) has moved to today's. */
+export const VIEW_MIGRATED_KEY = 'cgd.view-migrated.v1';
+
+/** Once per browser: an untouched old default 3D view becomes today's three-quarter view; a view the user set stays. */
+function migrateViewOnce(s: Session): Session {
+  try {
+    if (window.localStorage.getItem(VIEW_MIGRATED_KEY)) return s;
+    window.localStorage.setItem(VIEW_MIGRATED_KEY, '1');
+    const v = s.poseView;
+    const o = OLD_DEFAULT_VIEW;
+    const untouched = v.az === o.az && v.el === o.el && v.weights === o.weights && v.zoom === o.zoom && v.px === o.px && v.py === o.py;
+    if (!untouched) return s;
+    const d = defaultPoseView();
+    return { ...s, poseView: { ...v, az: d.az, el: d.el, weights: d.weights } };
+  } catch {
+    return s;
+  }
+}
+
 /**
  * Before Addition 13 the DXF panel held the profile clearance, the pin hole clearance and the disc hole clearance as its
  * own (app-wide) options. They are gearbox inputs now (tolerance.profileClearance, tolerance.holePlay = pin hole
@@ -581,7 +604,7 @@ export function loadSession(): Session {
   } catch {
     return defaultSession();
   }
-  s = migrateTrialsOnce(s);
+  s = migrateViewOnce(migrateTrialsOnce(s));
   // once: later gearboxes (new joints) start from the default spec, not from the old DXF options
   try {
     if (window.localStorage.getItem(TOLERANCE_MIGRATED_KEY)) return s;
@@ -666,10 +689,10 @@ export function importSession(text: string, current: Session): ImportOutcome {
   const merged = normalizeSession({ ...rest, wb, theme, hintsSeen, units, armPose, poseView }, { ...base, wb, theme, hintsSeen, units, armPose, poseView });
   const issues: string[] = [];
   const armErr = validateArmInputs(merged.arm).errors;
-  if (armErr.length) issues.push(`Arm: ${armErr[0]}`);
+  if (armErr.length) issues.push(`Arm: ${plainError(armErr[0])}`);
   for (const s of slotsOf(merged)) {
     const e = validateGearboxInputs(gearboxOf(merged, s)).errors;
-    if (e.length) issues.push(`${slotLabel(merged.arm, s)}: ${e[0]}`);
+    if (e.length) issues.push(`${slotLabel(merged.arm, s)}: ${plainError(e[0])}`);
   }
   const dxf = isObj(raw) && 'dxfOptions' in raw ? sanitizeDxfOptions(raw.dxfOptions) : null;
   return { ok: true, session: merged, issues, ...(dxf ? { dxfOptions: dxf } : {}) };
@@ -685,6 +708,12 @@ export function computeArmResult(arm: ArmInputs): ArmResult {
 
 /** True when the "loads from arm" toggle of a slot is on (Custom is always manual). */
 export const armToggle = (s: Pick<Session, 'useArmLoads'>, slot: Slot): boolean => slot !== CUSTOM && ownGet(s.useArmLoads, slot) !== false;
+
+/**
+ * True when a joint takes its torques from the arm while the arm has an input error. The engine then falls back on the
+ * torques stored with the gearbox, which nobody typed for this arm, so the screen shows no result made from them.
+ */
+export const waitsForArm = (s: Pick<Session, 'useArmLoads'>, slot: Slot, arm: Pick<ArmResult, 'valid'>): boolean => armToggle(s, slot) && !arm.valid;
 
 /** True when this slot takes T_req / T_des from the arm model right now. */
 export function loadsFromArm(s: Session, slot: Slot, arm: ArmResult): boolean {

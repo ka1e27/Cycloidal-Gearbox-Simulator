@@ -1,18 +1,22 @@
 import { useEffect, useMemo, useRef } from 'react';
 import { STANDOFF_MATERIAL_LABEL, checkMotor, createGearboxModel, outerStandoffSpecOf, type AdvisorDesign, type AdvisorLockKey, type MotorCheck, type RelaxHint } from '../../calc';
+import { WaitForArm } from '../components/ArmProblem';
 import { ExportDxfPanel } from '../components/ExportDxfPanel';
 import { NumberField } from '../components/NumberField';
+import { useFocusAnswer } from '../components/refocus';
 import {
-  Advanced, Button, Card, Cu, DataTable, EmptyState, FieldRow, Notice, ProgressBar, ResponsiveTable, Section,
-  StatusChip, STATUS_WORD, verdictKind,
+  Advanced, Button, Card, DataTable, EmptyState, FieldRow, Notice, ProgressBar, Section, StatusChip, STATUS_WORD, UtilBar, verdictKind,
 } from '../components/primitives';
 import { HELP } from '../help';
 import { fixed, num, thickness, util } from '../format';
-import { toEngineLocks, type AdvisorLockState } from '../advisorLocks';
+import { LOCK_VAR_KEYS, lockRowError, lockedCount, toEngineLocks, type AdvisorLockState } from '../advisorLocks';
 import { ratioPlanFor } from '../motorUi';
-import { applyAdvisorDesign, designApplied, gearboxOf, locksOf, presetFor, slotLabel, validateAdvisorOptions, type Slot } from '../session';
+import { checkTitle, partName } from '../plain';
+import { plainError } from '../plainError';
+import { applyAdvisorDesign, designApplied, gearboxOf, locksOf, presetFor, slotLabel, validateAdvisorOptions, waitsForArm, type Slot } from '../session';
 import { advisorKey, defaultAdvisorOptions, shoulderSystemFor, useEffectiveInputs, useStore } from '../store';
 import { DiscSvg } from '../viz/DiscFigure';
+import { modelFor } from '../workbench/status';
 import { AdvisorLocksPanel } from './AdvisorLocksPanel';
 
 // Releasing the ratio also leaves "from motor" mode (ratioMotor false), so the re-run really tries every Zp.
@@ -49,7 +53,7 @@ function scrollIntoColumn(el: HTMLElement | null, onlyIfHidden: boolean): void {
  * search settings, the lock table, run / progress / cancel, the result with its alternatives, hints and Apply.
  */
 export function AdvisorPanel({ slot }: { slot: Slot }) {
-  const { state, dispatch, updateGearbox, updateLocks, runAdvisor, cancelAdvisor, advisorRun, openSection, notify, fromArm, u } = useStore();
+  const { state, arm, dispatch, updateGearbox, applyGearboxChange, updateLocks, runAdvisor, cancelAdvisor, advisorRun, openSection, fromArm, u } = useStore();
   const eff = useEffectiveInputs(slot);
   const opts = state.advisor;
   const lockState = locksOf(state, slot);
@@ -87,8 +91,7 @@ export function AdvisorPanel({ slot }: { slot: Slot }) {
     : stale ? 'Run the advisor again first: the inputs or locks changed since this design was found.' : null);
   const apply = (d: AdvisorDesign, which: string) => {
     if (applyBlock(d)) return;
-    updateGearbox(slot, (g) => applyAdvisorDesign(g, d.inputs));
-    notify('success', `Applied the ${which} design to ${label}. The checks are updated.`);
+    applyGearboxChange(slot, (g) => applyAdvisorDesign(g, d.inputs), `Applied the ${which} design to ${label}. The checks are updated.`);
     openSection('checks', slot);
   };
   // after Apply the result is stale by definition: say "applied" when the gearbox now holds one of its designs
@@ -97,8 +100,12 @@ export function AdvisorPanel({ slot }: { slot: Slot }) {
     : [];
   const shownApplied = resultDesigns.some((d) => !!d && designApplied(stored, d.inputs));
 
-  // The run button sits above the lock table, the progress and the result below it: bring each into view as it
-  // appears, so pressing Run never leaves the answer out of sight.
+  // what the joint has now, for the "now" line of the result
+  const cur = useMemo(() => modelFor(eff).result, [eff]);
+  const now: Now | null = cur.valid ? { housingOD: cur.derived.housingOD, util: cur.maxUtilization } : null;
+
+  // There is a second Run button at the end of the lock table: bring the progress and the result into view as they
+  // appear, so pressing Run never leaves the answer out of sight.
   const outRef = useRef<HTMLDivElement>(null);
   const wasRunning = useRef(running);
   useEffect(() => {
@@ -111,30 +118,102 @@ export function AdvisorPanel({ slot }: { slot: Slot }) {
     return () => window.clearTimeout(t);
   }, [running]);
 
+  // the button that starts a run goes away with it: the keyboard focus then moves to the answer
+  const onRun = useFocusAnswer(running, outRef);
+  const start = (change?: Parameters<typeof runAdvisor>[1]) => { onRun(); runAdvisor(slot, change); };
+
+  const nLocked = lockedCount(lockState, plan.mode);
+  const lockError = LOCK_VAR_KEYS.some((k) => lockRowError(k, lockState, eff, plan.mode)) || !!lockRowError('maxHousingOD', lockState, eff, plan.mode);
+  if (waitsForArm(state, slot, arm)) {
+    return <WaitForArm joint={slot}>The advisor can look for a gearbox once the torque on the joint is known.</WaitForArm>;
+  }
   return (
     <div className="advisor-panel">
-      <div className="adv-settings">
-        <DataTable columns={1} rows={[
-          { label: 'Working torque, T_req', value: T(eff.Treq) },
-          { label: 'Design torque, T_des', value: T(eff.Tdes), note: slot === 'custom' ? 'typed in Gearbox design' : fromArmNow ? 'from the arm model' : 'typed in Loads (arm toggle off)' },
-        ]} />
-        <p className="section-note">
-          <button type="button" className="linkish" onClick={() => openSection(slot === 'custom' ? 'design' : 'loads', slot)}>Change the loads</button>
-        </p>
+      <p className="adv-intro">
+        Finds the smallest housing that carries {T(eff.Treq)} working and {T(eff.Tdes)} design torque ({fromArmNow ? 'from the arm' : 'typed by you'}),
+        with every part at or under {util(opts.target)} of its limit.{' '}
+        <button type="button" className="linkish" onClick={() => openSection(slot === 'custom' ? 'design' : 'loads', slot)}>Change the loads</button>
+      </p>
+      {/* a finished search has nothing to add on the same inputs; the notice below offers to run again once they change */}
+      {(running || !res || optMsg || lockError) && (
+        <div className="run-row">
+          {running
+            ? <Button variant="secondary" onClick={cancelAdvisor}>Cancel</Button>
+            : !res && <Button variant="primary" disabled={!canRun || lockError} onClick={() => start()}>Run advisor</Button>}
+          {optMsg && !running && <span className="small flag-fail">{u.text(optMsg)} (Search settings, Advanced: search limits).</span>}
+          {lockError && !running && <span className="small flag-fail">Fix the highlighted value under Your own values first.</span>}
+          {running && <span className="muted small">Searching in the background.</span>}
+          {otherRunning && <span className="muted small">A run for {slotLabel(state.arm, advisorRun.slot ?? '')} is in progress. Running here cancels it.</span>}
+        </div>
+      )}
 
-        <Section title="Target and wall">
-          <FieldRow label="Target utilization" help={HELP.target} htmlFor={`adv-target-${slot}`} stacked>
+      {plan.mode === 'motor' && !plan.feasible && (
+        <Notice kind="warning" title="The motor cannot drive any ratio the advisor searches"
+          actions={<Button size="sm" variant="secondary" onClick={() => updateLocks(slot, (l) => ({ ...l, ratioMotor: false, on: { ...l.on, Zp: false } }))}>Set the ratio to Free</Button>}>
+          The advisor searches the nearest Zp (Zp {plan.zps[0]}) so you still get a design, but this motor will fall short at it. Pick a stronger or faster motor in Motor & ratio, or leave the motor out of the ratio.
+        </Notice>
+      )}
+      <div ref={outRef} className="adv-out" role="group" aria-label="Result of the advisor" tabIndex={-1}>
+      {running && <RunningCard />}
+      {res && !running && (
+        <>
+          {stale && (shownApplied ? (
+            <Notice kind="success" title="Applied to Gearbox design" actions={<Button size="sm" variant="secondary" disabled={!canRun || lockError} onClick={() => start()}>Run again</Button>}>
+              One of the designs below is now your gearbox. Run again to search from its values.
+            </Notice>
+          ) : (
+            <Notice kind="info" title="Something changed since this run" actions={<Button size="sm" variant="primary" disabled={!canRun || lockError} onClick={() => start()}>Run again</Button>}>
+              The design below was found for your earlier values. Run again before you apply one.
+            </Notice>
+          ))}
+          {!res.valid && (
+            <Notice kind="error" title="The advisor could not run">
+              {u.text(plainError(res.errors[0] ?? 'Some values need fixing.'))}{' '}
+              {res.errors[0]?.startsWith('Locked') ? 'Fix that value under Your own values and run again.' : 'Fix it in Gearbox design and run again.'}
+            </Notice>
+          )}
+          {res.valid && !res.best && (
+            <Infeasible res={res} opts={opts} label={label} onApply={apply} motorCheckOf={motorCheckOf} applyBlock={applyBlock} now={now}
+              onRelax={(k) => start(unlockKey(k))} />
+          )}
+          {res.valid && res.best && (
+            <>
+              <Hero d={res.best} target={res.target} elapsed={res.elapsedMs} evaluated={res.evaluated} joint={label} now={now}
+                locked={res.locked} zpSearched={res.zpSearched} motorCheck={motorCheckOf(res.best)}
+                onApply={() => apply(res.best as AdvisorDesign, 'recommended')} applyBlocked={applyBlock(res.best)} />
+              <Alternatives res={res.alternatives} onApply={apply} applyBlock={applyBlock} />
+              <Advanced label="Export DXF of the recommended design">
+                <ExportDxfPanel inputs={res.best.inputs} label={`${label} advisor design`} />
+              </Advanced>
+              {res.warnings.length > 0 && (
+                <ul className="plain-list warn-list">{res.warnings.map((w) => <li key={w}>{u.text(w)}</li>)}</ul>
+              )}
+            </>
+          )}
+        </>
+      )}
+      </div>
+
+      <div className="adv-settings">
+        <Section title="Your own values" summary={`${nLocked} of ${LOCK_VAR_KEYS.length} locked`} remember="adv.locks"
+          defaultOpen={lockError || lockState.limitOn || LOCK_VAR_KEYS.some((k) => k !== 'Zp' && lockState.on[k])}>
+          <AdvisorLocksPanel slot={slot} eff={eff} chosen={chosen} running={running} hasResult={!!res} canRun={canRun}
+            onRun={() => start()} onCancel={cancelAdvisor} plan={plan} zpSearched={zpSearched} />
+        </Section>
+        <Section title="Search settings" summary={`up to ${util(opts.target)}, ${u.fu('length', stored.wall, { dp: 1, trim: true })} wall`} remember="adv.settings"
+          defaultOpen={!!optMsg || dLo}>
+          <FieldRow label="Highest load allowed" help={HELP.target} htmlFor={`adv-target-${slot}`} stacked>
             <div className="target-row">
               <input id={`adv-target-${slot}`} type="range" min={0.7} max={1} step={0.01} value={opts.target}
-                onChange={(e) => set({ target: Number(e.target.value) })} aria-valuetext={`${opts.target.toFixed(2)} of each limit`} />
-              <output className="target-out" htmlFor={`adv-target-${slot}`}>{opts.target.toFixed(2)}</output>
+                onChange={(e) => set({ target: Number(e.target.value) })} aria-valuetext={`${util(opts.target)} of each limit`} />
+              <output className="target-out" htmlFor={`adv-target-${slot}`}>{util(opts.target)}</output>
             </div>
           </FieldRow>
-          <NumberField label="Housing wall thickness" quantity="length" value={gearboxOf(state, slot).wall}
+          <NumberField label="Housing wall thickness" quantity="length" value={stored.wall}
             onChange={(x) => updateGearbox(slot, (g) => ({ ...g, wall: x ?? 0 }))} defaultValue={ref.wall} help={HELP.advWall} step={0.5} />
           <Advanced label="Advanced: search limits">
             <NumberField label="Smallest pin circle" symbol="D min" quantity="length" value={opts.Dmin} onChange={(x) => set({ Dmin: x ?? 0 })}
-              defaultValue={dOpts.Dmin} help={HELP.Dmin} step={1} error={optErr.Dmin ?? (dLo ? 'D min must be below D max' : null)} />
+              defaultValue={dOpts.Dmin} help={HELP.Dmin} step={1} error={optErr.Dmin ?? (dLo ? 'The smallest pin circle must be below the largest' : null)} />
             <NumberField label="Largest pin circle" symbol="D max" quantity="length" value={opts.Dmax} onChange={(x) => set({ Dmax: x ?? 0 })}
               defaultValue={dOpts.Dmax} help={HELP.Dmax} step={1} error={optErr.Dmax ?? null} />
             <NumberField label="Minimum gap between outer pins" quantity="length" value={opts.minPinClearance}
@@ -144,97 +223,30 @@ export function AdvisorPanel({ slot }: { slot: Slot }) {
               onChange={(x) => set({ altWindowMm: x ?? 0 })} defaultValue={dOpts.altWindowMm} help={HELP.altWindowMm} step={1}
               error={optErr.altWindowMm ?? null} />
           </Advanced>
+          <div className="mat-summary">
+            <p className="section-note">The search keeps the materials and the pin type of this gearbox.{' '}
+              <button type="button" className="linkish" onClick={() => openSection('design', slot)}>Change them in Gearbox design</button></p>
+            <div><span className="muted">Disc</span> {eff.discMaterial.kind === 'polymer' ? 'polymer' : 'metal'}, E {u.fu('stress', eff.discMaterial.E, { dp: 0 })}, Sy {u.fu('stress', eff.discMaterial.Sy, { dp: 0 })}</div>
+            <div><span className="muted">Outer pins</span> {eff.outerPin.construction === 'integral' ? 'machined into the housing (no pins)' : eff.outerPin.construction === 'solid' ? 'solid pins'
+              : eff.outerPin.construction === 'shoulderBolt' ? `shoulder bolts (${shoulderSystemFor(state.units) === 'inch' ? 'inch' : 'metric'} sizes searched)`
+              : eff.outerPin.construction === 'standoff' ? `round standoffs, ${STANDOFF_MATERIAL_LABEL[outerStandoffSpecOf(eff.outerPin).standoffMaterial].toLowerCase()} (${shoulderSystemFor(state.units) === 'inch' ? 'inch' : 'metric'} sizes searched)` : 'bolt + bushing'}</div>
+            <div><span className="muted">Inner pins</span> {eff.innerPin.construction === 'solid' ? 'solid pins' : 'standoffs'}</div>
+          </div>
         </Section>
-
-        <div className="mat-summary">
-          <div><span className="muted">Disc</span> {eff.discMaterial.kind === 'polymer' ? 'polymer' : 'metal'}, E {u.fu('stress', eff.discMaterial.E, { dp: 0 })}, Sy {u.fu('stress', eff.discMaterial.Sy, { dp: 0 })}</div>
-          <div><span className="muted">Outer pins</span> {eff.outerPin.construction === 'integral' ? 'machined into the housing (no pins)' : eff.outerPin.construction === 'solid' ? 'solid pins'
-            : eff.outerPin.construction === 'shoulderBolt' ? `shoulder bolts (${shoulderSystemFor(state.units) === 'inch' ? 'inch' : 'metric'} sizes searched)`
-            : eff.outerPin.construction === 'standoff' ? `round standoffs, ${STANDOFF_MATERIAL_LABEL[outerStandoffSpecOf(eff.outerPin).standoffMaterial].toLowerCase()} (${shoulderSystemFor(state.units) === 'inch' ? 'inch' : 'metric'} sizes searched)` : 'bolt + bushing'}</div>
-          <div><span className="muted">Inner pins</span> {eff.innerPin.construction === 'solid' ? 'solid pins' : 'standoffs'}</div>
-          <button type="button" className="linkish" onClick={() => openSection('design', slot)}>Materials and pin type come from Gearbox design</button>
-        </div>
-
-        <div className="run-row">
-          {running ? (
-            <Button variant="secondary" onClick={cancelAdvisor}>Cancel</Button>
-          ) : (
-            <Button variant="primary" disabled={!canRun} onClick={() => runAdvisor(slot)}>{res ? 'Run again' : 'Run advisor'}</Button>
-          )}
-          {optMsg && !running && <span className="small flag-fail">{u.text(optMsg)} (Target and wall, Advanced: search limits).</span>}
-          {running && <span className="muted small">Searching in the background.</span>}
-          {otherRunning && <span className="muted small">A run for {slotLabel(state.arm, advisorRun.slot ?? '')} is in progress; running here cancels it.</span>}
-        </div>
-      </div>
-
-      {plan.mode === 'motor' && !plan.feasible && (
-        <Notice kind="warning" title="The motor cannot drive any ratio the advisor searches"
-          actions={<Button size="sm" variant="secondary" onClick={() => updateLocks(slot, (l) => ({ ...l, ratioMotor: false, on: { ...l.on, Zp: false } }))}>Set the ratio to Free</Button>}>
-          The advisor searches the nearest Zp (Zp {plan.zps[0]}) so you still get a design, but this motor will fall short at it. Pick a stronger or faster motor in Motor & ratio, or leave the motor out of the ratio.
-        </Notice>
-      )}
-      <AdvisorLocksPanel slot={slot} eff={eff} chosen={chosen} running={running} hasResult={!!res} canRun={canRun}
-        onRun={() => runAdvisor(slot)} onCancel={cancelAdvisor} plan={plan} zpSearched={zpSearched} />
-      <div ref={outRef} className="adv-out">
-      {running && <RunningCard />}
-      {!running && !res && (
-        <Card>
-          <EmptyState title="No design yet">
-            <p>
-              Press <strong>Run advisor</strong>. It finds the smallest housing where every check stays at or under {opts.target.toFixed(2)},
-              optimizing only the variables you left free, then lists alternatives.
-            </p>
-          </EmptyState>
-        </Card>
-      )}
-      {res && !running && (
-        <>
-          {stale && (shownApplied ? (
-            <Notice kind="success" title="Applied to Gearbox design" actions={<Button size="sm" variant="secondary" onClick={() => runAdvisor(slot)}>Run again</Button>}>
-              One of the designs below is now in Gearbox design. Run again to search from the new values.
-            </Notice>
-          ) : (
-            <Notice kind="info" title="Inputs or locks changed since this run" actions={<Button size="sm" variant="secondary" onClick={() => runAdvisor(slot)}>Run again</Button>}>
-              The design below was found for the earlier settings, so it cannot be applied until you run again.
-            </Notice>
-          ))}
-          {!res.valid && (
-            <Notice kind="error" title="The advisor could not run">
-              {u.text(res.errors[0] ?? 'Check the inputs.')}{' '}
-              {res.errors[0]?.startsWith('Locked') ? 'Fix the locked value above and run again.' : 'Fix it in Gearbox design and run again.'}
-            </Notice>
-          )}
-          {res.valid && !res.best && (
-            <Infeasible res={res} opts={opts} label={label} onApply={apply} motorCheckOf={motorCheckOf} applyBlock={applyBlock}
-              onRelax={(k) => runAdvisor(slot, unlockKey(k))} />
-          )}
-          {res.valid && res.best && (
-            <>
-              <Hero d={res.best} target={res.target} elapsed={res.elapsedMs} evaluated={res.evaluated} joint={label}
-                locked={res.locked} zpSearched={res.zpSearched} motorCheck={motorCheckOf(res.best)}
-                onApply={() => apply(res.best as AdvisorDesign, 'recommended')} applyBlocked={applyBlock(res.best)} />
-              <Advanced label="Export DXF of this design">
-                <ExportDxfPanel inputs={res.best.inputs} label={`${label} advisor design`} />
-              </Advanced>
-              <Alternatives res={res.alternatives} onApply={apply} applyBlock={applyBlock} />
-              {res.warnings.length > 0 && (
-                <ul className="plain-list warn-list">{res.warnings.map((w) => <li key={w}>{u.text(w)}</li>)}</ul>
-              )}
-            </>
-          )}
-        </>
-      )}
       </div>
     </div>
   );
 }
 
+/** What the joint has now, to compare a design with: housing OD (mm) and its highest load. null when it cannot be computed. */
+interface Now { housingOD: number; util: number }
+
 function RunningCard() {
   const { advisorRun, u } = useStore();
   const p = advisorRun.progress;
   const sub = p?.phase === 'verify' ? 'Re-checking the best designs at full resolution.'
-    : p?.phase === 'closest' ? 'No design meets the target. Looking for the closest one within your locks.'
-    : p?.phase === 'hints' ? 'Checking which locks could be relaxed.'
+    : p?.phase === 'closest' ? 'No design stays under the limit you set. Looking for the closest one.'
+    : p?.phase === 'hints' ? 'Checking which of your own values could be freed.'
     : 'Trying pin circle diameters from small to large.';
   return (
     <Card title="Searching…">
@@ -253,12 +265,14 @@ function RunningCard() {
 function Tag({ k, locked }: { k: AdvisorLockKey; locked: readonly AdvisorLockKey[] | undefined }) {
   if (!locked) return null;
   const isLocked = locked.includes(k);
-  return <span className={`lk-tag ${isLocked ? 'is-locked' : 'is-opt'}`}>{isLocked ? 'Locked' : 'Optimized'}</span>;
+  // what the advisor chose is the normal case and needs no mark
+  return isLocked ? <span className="lk-tag is-locked">Your value</span> : null;
 }
 
 /** The infeasible case: the closest design, what governs it, and the locks to relax (each with a one-click re-run). */
-function Infeasible({ res, opts, label, onApply, onRelax, motorCheckOf, applyBlock }: {
+function Infeasible({ res, opts, label, onApply, onRelax, motorCheckOf, applyBlock, now }: {
   res: NonNullable<ReturnType<typeof useStore>['advisorRun']['result']>;
+  now: Now | null;
   opts: { Dmin: number; Dmax: number };
   label: string;
   onApply: (d: AdvisorDesign, which: string) => void;
@@ -274,28 +288,28 @@ function Infeasible({ res, opts, label, onApply, onRelax, motorCheckOf, applyBlo
   return (
     <>
       <Card className="closest-card">
-        <EmptyState title={`No design meets a target of ${res.target.toFixed(2)}${hasLocks ? ' with these locks' : ''}`}>
+        <EmptyState title={`No design keeps every part under ${util(res.target)}${hasLocks ? ' with your own values' : ''}`}>
           {hasLocks
-            ? <p>Nothing the free variables can reach keeps every check under the target while your locked values stay as they are.</p>
-            : <p>Nothing between D = {u.fu('length', opts.Dmin, { dp: 1, trim: true })} and {u.fu('length', opts.Dmax, { dp: 1, trim: true })} keeps every check under the target with these loads and materials.</p>}
+            ? <p>Nothing the advisor can still change is enough while the values you locked stay as they are.</p>
+            : <p>No pin circle between {u.fu('length', opts.Dmin, { dp: 1, trim: true })} and {u.fu('length', opts.Dmax, { dp: 1, trim: true })} is enough with these loads and materials.</p>}
         </EmptyState>
       </Card>
 
       {res.closest && (
-        <Hero d={res.closest} target={res.target} elapsed={res.elapsedMs} evaluated={res.evaluated} joint={label}
+        <Hero d={res.closest} target={res.target} elapsed={res.elapsedMs} evaluated={res.evaluated} joint={label} now={now}
           locked={res.locked} zpSearched={res.zpSearched} motorCheck={motorCheckOf(res.closest)} closest onApply={() => onApply(res.closest as AdvisorDesign, 'closest')}
           applyBlocked={applyBlock?.(res.closest) ?? null} />
       )}
 
       {res.relaxHints.length > 0 && (
-        <Card title="Relax a lock">
-          <p className="card-sub">Each line was checked by re-running the advisor with only that lock released: a design that meets {res.target.toFixed(2)} really exists.</p>
+        <Card title="Free one of your values">
+          <p className="card-sub">The advisor tried each of these: with only that value freed, a design that stays under {util(res.target)} exists.</p>
           <ul className="hint-list">
             {res.relaxHints.map((h) => (
               <li className="hint-item" key={h.key}>
                 <span className="hint-text">
                   {u.text(h.text)}
-                  <small className="hint-meta">All other locks stay as they are.</small>
+                  <small className="hint-meta">Your other values stay as they are.</small>
                 </span>
                 <Button size="sm" variant="secondary" onClick={() => onRelax(h.key)}>
                   {h.key === 'maxHousingOD' ? 'Remove the limit and re-run' : h.key === 'Zp' && res.zpSearched ? 'Ignore the motor ratio and re-run' : `Unlock ${h.name} and re-run`}
@@ -306,14 +320,14 @@ function Infeasible({ res, opts, label, onApply, onRelax, motorCheckOf, applyBlo
         </Card>
       )}
       {res.relaxHints.length === 0 && hasLocks && (
-        <Card title="Relax a lock">
-          <p className="card-sub">Releasing any single lock is not enough. Free two or more variables, raise the target toward 1.00, use a stronger disc material, or lower the loads.</p>
+        <Card title="Free more of your values">
+          <p className="card-sub">Freeing any single one is not enough. Free two or more, allow a higher load (Search settings, up to 100%), use a stronger disc material, or lower the loads.</p>
         </Card>
       )}
       {!hasLocks && (
         <Card>
           <ul className="plain-list">
-            <li>Raise the target toward 1.00, or unlock the gear ratio so it can vary.</li>
+            <li>Allow a higher load (Search settings, up to 100%), or free the gear ratio.</li>
             <li>Use a stronger disc material or solid steel pins, or lower the loads of the arm.</li>
             <li>Increase the largest pin circle.</li>
           </ul>
@@ -326,15 +340,17 @@ function Infeasible({ res, opts, label, onApply, onRelax, motorCheckOf, applyBlo
   );
 }
 
-export function Hero({ d, target, elapsed, evaluated, joint, onApply, locked, closest, zpSearched, motorCheck, applyBlocked = null }: {
+export function Hero({ d, target, elapsed, evaluated, joint, onApply, locked, closest, zpSearched, motorCheck, applyBlocked = null, now = null }: {
   d: AdvisorDesign; target: number; elapsed: number; evaluated: number; joint: string; onApply: () => void;
   /** Why Apply is off right now (the result is stale, or this design is already applied); null = Apply is on */
   applyBlocked?: string | null;
+  /** The gearbox the joint has now, to compare with */
+  now?: Now | null;
   /** Zp values searched when the ratio came from the motor (shown on the ratio row), else null */
   zpSearched?: number[] | null;
   /** The motor against this design's ratio (Addition 8), or null/omitted */
   motorCheck?: MotorCheck | null;
-  /** Variables that were locked for this run: rows get a Locked / Optimized tag. Omit for no tags. */
+  /** Variables that were locked for this run: their rows say "Your value". Omit for no marks. */
   locked?: readonly AdvisorLockKey[];
   /** This is the closest design (it does not meet the target) */
   closest?: boolean;
@@ -361,26 +377,32 @@ export function Hero({ d, target, elapsed, evaluated, joint, onApply, locked, cl
   return (
     <section className={`card hero${closest ? ' closest-card' : ''}`}>
       <header className="card-head">
-        <h3 className="card-title">{closest ? 'Closest design' : 'Recommended design'} · {joint}</h3>
-        <StatusChip kind={kind}>{STATUS_WORD[kind]} · MAX {util(d.maxUtilization)}</StatusChip>
+        <h3 className="card-title">{closest ? 'Closest design' : 'Recommended design'} for {joint}</h3>
+        <StatusChip kind={kind}>{STATUS_WORD[kind]} {util(d.maxUtilization)}</StatusChip>
       </header>
       <h2 className="hero-title">
         {L(d.housingOD, 1)} housing, {num(d.ratio, 0)}:1, {d.discs} disc{d.discs > 1 ? 's' : ''}
       </h2>
       {closest ? (
         <p className="hero-sub closest-note">
-          Lowest maximum utilization within your locks. It does not meet the target of {target.toFixed(2)}:{' '}
-          <strong>{d.governingLabel}</strong> governs at {util(d.maxUtilization)}.
+          The best your own values allow, but not under {util(target)}: the weakest point is{' '}
+          <strong>{r.governing ? partName(r.governing) : d.governingLabel}</strong>, at {util(d.maxUtilization)} of its limit.
         </p>
       ) : (
-        <p className="hero-sub">Smallest housing where every check stays at or under {target.toFixed(2)}.</p>
+        <p className="hero-sub">The smallest housing with every part at or under {util(target)} of its limit.</p>
       )}
+      {now && <p className="hero-now">Now: {L(now.housingOD, 1)} housing, {util(now.util)} of its limit.</p>}
+      <div className="hero-act">
+        <Button variant="primary" onClick={onApply} disabled={!!applyBlocked} title={applyBlocked ?? undefined}>
+          {closest ? 'Apply the closest design' : 'Apply this design'}
+        </Button>
+        {applyBlocked && <p className="hero-note strong">{applyBlocked}</p>}
+      </div>
 
       <div className="hero-grid">
         <div className="hero-fig">
           <DiscSvg drawing={drawing} peak={Math.max(r.loads.FRingPeak, 1)} theme={resolvedTheme} Rp={r.derived.Rp} rr={d.inputs.rr} size={220}
             label={closest ? 'Preview of the closest disc at input angle zero' : 'Preview of the recommended disc at input angle zero'} />
-          <div className="hero-fig-cap">Preview at θ = 0°</div>
         </div>
         <DataTable
           columns={1}
@@ -395,38 +417,36 @@ export function Hero({ d, target, elapsed, evaluated, joint, onApply, locked, cl
               note: motorCheck.status === 'ok' ? `peak, enough for T_des ${u.fu('torque', d.inputs.Tdes, { fixed: true })}` : u.text(motorCheck.problems[0] ?? 'falls short'),
               flag: motorCheck.status === 'ok' ? undefined : ('fail' as const),
             }] : []),
-            { label: 'Outer pins', value: outerDesc, note: locked ? T('outerPin') : undefined },
-            { label: 'Inner pins', value: innerDesc, note: <>{`Rw ${L(d.Rw, 1)}`}{T('innerPin')}</> },
+            { label: 'Outer pins', value: outerDesc, text: true, note: locked ? T('outerPin') : undefined },
+            { label: 'Inner pins', value: innerDesc, text: true, note: <>{`Rw ${L(d.Rw, 1)}`}{T('innerPin')}</> },
             { label: 'Inner pin count, Zw', value: String(d.Zw), note: locked ? T('Zw') : undefined },
             { label: 'Disc thickness, L', value: thickness(u, d.L), note: locked ? T('L') : undefined },
             { label: 'Discs', value: String(d.discs), note: <>{`${u.fu('mass', r.mass.perDisc_g, { dp: 0 })} each`}{T('discs')}</> },
             { label: 'Eccentric bearing', value: d.bearingName, note: <>{`OD ${L(d.bearingOD, 0)}`}{T('bearing')}</> },
             { label: 'Disc mass', value: u.fu('mass', d.massTotal_g, { dp: 0 }) },
-            { label: 'Governing check', value: d.governingLabel, note: `utilization ${util(d.maxUtilization)}` },
+            { label: 'Weakest point', value: r.governing ? checkTitle(r.governing) : d.governingLabel, text: true, note: `${util(d.maxUtilization)} of its limit` },
           ]}
         />
       </div>
-      {locked && (
-        <p className="lk-legend">
-          <span><span className="lk-tag is-locked">Locked</span> your value, returned exactly</span>
-          <span><span className="lk-tag is-opt">Optimized</span> chosen by the advisor</span>
-        </p>
-      )}
-
       {motorCheck?.overload?.exceeds && (
         <Notice kind="warning" title="Motor can overload this design">
           {u.text(motorCheck.overload.message)}
         </Notice>
       )}
-      <div className="hero-foot">
-        <Button variant="primary" iconAfter="arrow" onClick={onApply} disabled={!!applyBlocked} title={applyBlocked ?? undefined}>
-          {closest ? 'Apply closest to Gearbox' : 'Apply to Gearbox'}
-        </Button>
-        {applyBlocked && <p className="hero-note strong">{applyBlocked}</p>}
-        <p className="hero-note">
-          Verify bearing ratings on the datasheet: the C and C0 values here are approximate. Searched {num(evaluated, 0)} designs in {num(elapsed / 1000, 1)} s.
-        </p>
-      </div>
+      <Advanced label="How close every part is to its limit" remember="advisor.checks">
+        <ul className="mini-checks">
+          {[...r.checks].sort((a, b) => b.utilization - a.utilization).map((c) => (
+            <li key={c.id}>
+              <span>{checkTitle(c)}</span>
+              <UtilBar value={c.utilization} kind={c.status} label={`${checkTitle(c)}: ${util(c.utilization)} of its limit`} />
+              <span className="util-num" aria-hidden="true">{util(c.utilization)}</span>
+            </li>
+          ))}
+        </ul>
+      </Advanced>
+      <p className="hero-note hero-foot">
+        Check the bearing ratings on its datasheet: the C and C0 values here are approximate. {num(evaluated, 0)} designs checked in {num(elapsed / 1000, 1)} s.
+      </p>
     </section>
   );
 }
@@ -444,59 +464,37 @@ export function Alternatives({ res, onApply, applyBlock }: {
     { key: 'light', label: 'Lightest', d: res.lightest },
     { key: 'margin', label: 'Most margin', d: res.mostMargin },
   ];
-  const ul = u.sym('length');
-  const L = (mm: number, dp: number) => u.f('length', mm, { dp, fixed: true });
+  const L = (mm: number, dp: number) => u.fu('length', mm, { dp, fixed: true });
   return (
     <Card title="Alternatives">
-      <p className="card-sub">Smallest with each disc count, then the lightest and the most margin within a few millimetres of the best housing.</p>
-      <ResponsiveTable threshold={900} className="alt-table">
-        <thead>
-          <tr>
-            <th scope="col">Option</th>
-            <th scope="col" className="num">Housing OD<small>{ul}</small></th>
-            <th scope="col" className="num">Ratio</th>
-            <th scope="col" className="num">D<small>{ul}</small></th>
-            <th scope="col" className="num">e<small>{ul}</small></th>
-            <th scope="col" className="num">Pins out / in<small>{ul} OD</small></th>
-            <th scope="col" className="num">L<small>{ul}</small></th>
-            <th scope="col" className="num">Discs</th>
-            <th scope="col">Bearing</th>
-            <th scope="col" className="num">Mass<small>{u.sym('mass')}</small></th>
-            <th scope="col" className="num">Max util.</th>
-            <th scope="col"><span className="visually-hidden">Apply</span></th>
-          </tr>
+      <p className="card-sub">The smallest with one and with two discs, then the lightest and the one with the most margin within a few millimetres of the best housing.</p>
+      <table className="alt-table">
+        <thead className="visually-hidden">
+          <tr><th scope="col">Option</th><th scope="col">Design</th><th scope="col">Apply</th></tr>
         </thead>
         <tbody>
           {rows.map(({ key, label, d }) => (
             <tr key={key}>
-              <th scope="row" data-label="Option">
-                {label}
-                {d?.sameAsBest && <span className="tag">= recommended</span>}
-              </th>
+              <th scope="row">{label}{d && <small>{util(d.maxUtilization)} of its limit</small>}</th>
               {d ? (
                 <>
-                  <td className="num" data-label="Housing OD">{L(d.housingOD, 0)}<Cu>{ul}</Cu></td>
-                  <td className="num" data-label="Ratio">{num(d.ratio, 0)}:1</td>
-                  <td className="num" data-label="D">{L(d.D, 0)}<Cu>{ul}</Cu></td>
-                  <td className="num" data-label="e">{L(d.e, 3)}<Cu>{ul}</Cu></td>
-                  <td className="num" data-label="Pins out / in">{L(d.outerPinOD, 1)} / {L(d.innerPinOD, 1)}<Cu>{ul}</Cu></td>
-                  <td className="num" data-label="L">{thickness(u, d.L, false)}<Cu>{ul}</Cu></td>
-                  <td className="num" data-label="Discs">{d.discs}</td>
-                  <td data-label="Bearing">{d.bearingName}</td>
-                  <td className="num" data-label="Mass">{u.f('mass', d.massTotal_g, { dp: 0, fixed: true })}<Cu>{u.sym('mass')}</Cu></td>
-                  <td className="num" data-label="Max util.">{util(d.maxUtilization)}</td>
-                  <td className="act" data-label="">
+                  <td>
+                    <span className="jt-main">{L(d.housingOD, 0)} housing, {num(d.ratio, 0)}:1, {d.discs} disc{d.discs > 1 ? 's' : ''}{d.sameAsBest && <span className="tag">recommended</span>}</span>
+                    <span className="jt-sub">Pin circle {L(d.D, 0)}, e {L(d.e, 3)}, disc {thickness(u, d.L)} thick</span>
+                    <span className="jt-sub">Pins {L(d.outerPinOD, 1)} outer, {L(d.innerPinOD, 1)} inner; bearing {d.bearingName}; {u.fu('mass', d.massTotal_g, { dp: 0, fixed: true })}</span>
+                  </td>
+                  <td className="act">
                     <Button size="sm" variant="secondary" onClick={() => onApply(d, label.toLowerCase())}
                       disabled={!!applyBlock?.(d)} title={applyBlock?.(d) ?? undefined}>Apply</Button>
                   </td>
                 </>
               ) : (
-                <td colSpan={11} className="none-found" data-label="">None found in the search window</td>
+                <td colSpan={2} className="none-found">None found in the search window</td>
               )}
             </tr>
           ))}
         </tbody>
-      </ResponsiveTable>
+      </table>
     </Card>
   );
 }

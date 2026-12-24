@@ -1,46 +1,50 @@
-import { useDeferredValue, useMemo } from 'react';
-import { summarizeAllJoints, type JointSummaryRow, type ServoRow } from '../../calc';
-import { Button, Card, Cu, Notice, ResponsiveTable, STATUS_WORD, StatusChip, UtilBar, verdictKind } from '../components/primitives';
-import { InfoTip } from '../components/InfoTip';
-import { HELP } from '../help';
-import { motorChip } from '../motorUi';
-import { DASH, fixed, num, thickness, util } from '../format';
-import { useToleranceVersion } from '../tolerance';
-import { useStore } from '../store';
+import { useDeferredValue, useMemo, type MouseEvent, type ReactNode } from 'react';
+import { summarizeAllJoints, type JointMotorInfo, type JointSummaryRow, type ServoRow } from '../../calc';
+import { Button, Notice, StatusChip, UtilBar } from '../components/primitives';
 import { JointTag } from '../components/JointTag';
+import { ArmProblem } from '../components/ArmProblem';
+import { DASH, fixed, num, thickness, util } from '../format';
+import { motorChip } from '../motorUi';
+import { plainName, summaryLine, weakDriveLine } from '../plain';
+import { jointArmError, plainError } from '../plainError';
+import { waitsForArm } from '../session';
+import { useStore } from '../store';
+import { useToleranceVersion } from '../tolerance';
+import { gearboxStatus, plainMotor, plainStatus } from '../workbench/status';
+import { useJointStatuses } from '../workbench/useStatuses';
 
-
-/** Current ratio and what the motor recommends. */
-function RatioCell({ zp, info }: { zp: number; info: JointSummaryRow['motor'] }) {
-  const { u } = useStore();
+/** The ratio the motor needs, as a small line under the gearbox: "motor needs 24:1 (Zp 25)"; "only" when less would do. */
+function motorRatio(zp: number, info: JointMotorInfo | null): { text: string; bad?: boolean } | null {
   const rec = info?.recommendation ?? null;
-  const cur = Number.isFinite(zp) ? `${num(zp - 1, 0)}:1` : DASH;
-  let sub: string | null = null;
-  let cls = '';
-  if (rec) {
-    if (rec.Zp != null) {
-      const same = rec.Zp === zp;
-      sub = same ? 'matches the motor' : `motor wants ${rec.Zp - 1}:1 (Zp ${rec.Zp})`;
-      cls = same ? 'is-same' : '';
-    } else if (rec.status === 'incomplete') sub = 'no peak torque yet';
-    else { sub = rec.headline; cls = 'is-bad'; }
-  }
+  if (!rec || rec.status === 'incomplete') return null;
+  // a motor that is too slow at this ratio needs the lower one, so that is no "only"
+  const less = rec.Zp != null && rec.Zp < zp && info?.check.status !== 'short';
+  if (rec.Zp != null) return { text: rec.Zp === zp ? 'ratio matches the motor' : `motor needs ${less ? 'only ' : ''}${rec.Zp - 1}:1 (Zp ${rec.Zp})` };
+  if (rec.infeasibleBy === 'range') return { text: `motor needs ${fixed(rec.ratioMin, 1)}:1 or more`, bad: true };
+  return { text: rec.headline, bad: true };
+}
+
+/** A table cell: the main value on top, details in small lines below. `label` names it when the row is a card. */
+function Cell({ label, main, children, className }: { label: string; main: ReactNode; children?: ReactNode; className?: string }) {
   return (
-    <td data-label="Ratio">
-      <span className="ratio-cmp">{cur}{sub && <small className={cls}>{u.text(sub)}</small>}</span>
+    <td role="cell" data-label={label} className={className}>
+      <span className="jt-main">{main}</span>
+      {children}
     </td>
   );
 }
 
-function MotorChipCell({ info }: { info: JointSummaryRow['motor'] }) {
-  if (!info) return <td data-label="Motor" className="muted">{DASH}</td>;
+function MotorLine({ info }: { info: JointMotorInfo | null }) {
+  const { u } = useStore();
+  if (!info) return null;
   const c = motorChip(info);
-  return <td data-label="Motor"><span title={c.title}><StatusChip kind={c.kind}>{c.word}</StatusChip></span></td>;
+  return <span className="jt-sub jt-motor" title={u.text(c.title)}><StatusChip kind={c.kind}>{plainMotor(c.word)}</StatusChip></span>;
 }
 
-/** The All Joints table (CLAUDE.md Addition 4), shown as the Summary stage. Clicking a row selects that joint. */
+/** Every joint side by side (CLAUDE.md Addition 4), shown as the Summary stage. Clicking a row selects that joint. */
 export function JointsSummary() {
   const { state, selectItem, openSection, patchWb, runAdvisor, u } = useStore();
+  const statuses = useJointStatuses();
   const dep = useDeferredValue({ arm: state.arm, gb: state.gearboxes, use: state.useArmLoads });
   const tv = useToleranceVersion();
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -53,156 +57,136 @@ export function JointsSummary() {
     ];
     return all.sort((a, b) => a.i - b.i);
   }, [sum]);
-  const nGear = sum.rows.length;
-  const nServo = sum.servos.length;
-  // ratio and motor columns appear once any joint has motor data
-  const anyMotor = lines.some((l) => !!l.row.motor);
 
-  const open = (joint: string, what: 'gearbox' | 'design') => {
-    if (what === 'design') {
-      openSection('advisor', joint);
-      runAdvisor(joint);
-    } else {
-      selectItem(joint);
-      patchWb({ mobile: 'details' });
-    }
-  };
+  const open = (joint: string) => { selectItem(joint); patchWb({ mobile: 'details' }); };
+  const design = (joint: string) => { openSection('advisor', joint); runAdvisor(joint); };
   /** Row click: select the joint unless the click was on a button inside the row */
-  const rowClick = (joint: string) => (e: React.MouseEvent) => {
+  const rowClick = (joint: string) => (e: MouseEvent) => {
     if ((e.target as HTMLElement).closest('button, a, input')) return;
     selectItem(joint);
   };
-  const selCls = (joint: string) => (state.wb.sel === joint ? ' is-selected' : '');
+  const cls = (joint: string, extra = '') => `is-clickable${state.wb.sel === joint ? ' is-selected' : ''}${extra}`;
+  const T = (x: number) => u.fu('torque', x, { fixed: true });
+  const armOk = sum.arm.valid;
+  // with an error in the arm, a gearbox that takes its torques from it has no result (the engine's uses older torques)
+  const waits = (r: JointSummaryRow) => waitsForArm({ useArmLoads: dep.use }, r.joint, sum.arm);
+  const checked = sum.rows.filter((r) => !waits(r));
+  const count = (v: JointSummaryRow['verdict']) => checked.filter((r) => r.verdict === v).length;
+  const answer = summaryLine({
+    pass: count('pass'), marginal: count('marginal'), fail: count('fail'), invalid: count('invalid'), waiting: sum.rows.length - checked.length,
+  });
+  // a gearbox can hold while its motor cannot drive it, so the answer names both
+  const motors = (word: string) => checked.filter((r) => motorChip(r.motor).word === word).length;
+  const servos = (word: string) => sum.servos.filter((r) => statuses[r.index]?.word === word).length;
+  const headline = [
+    answer,
+    weakDriveLine(motors('TOO WEAK'), servos('SERVO TOO SMALL')),
+    weakDriveLine(motors('TOO SLOW'), servos('SERVO TOO SLOW'), 'too slow'),
+  ].filter(Boolean).join(' ');
 
-  const c = sum.counts;
-  const T = (x: number) => u.f('torque', x, { fixed: true });
-  const nm = u.sym('torque');
   return (
     <div className="summary-view">
       <div className="summary-head">
         <h2 className="summary-title">All joints</h2>
-        <div className="count-chips" aria-label="Verdict counts">
-          <StatusChip kind="ok">{c.pass} PASS</StatusChip>
-          <StatusChip kind="marginal">{c.marginal} MARGINAL</StatusChip>
-          <StatusChip kind="fail">{c.fail + c.invalid} FAIL</StatusChip>
-        </div>
+        {headline && <p className="summary-line">{headline}</p>}
       </div>
 
-      {!sum.arm.valid && (
-        <Notice kind="warning" title="The arm model has an input error">
-          {u.text(sum.arm.errors[0] ?? '')}. The typed torques of each joint are used until it is fixed.
-          <div className="notice-actions"><Button size="sm" variant="secondary" onClick={() => selectItem('arm')}>Open the Arm settings</Button></div>
+      {!armOk && (
+        <ArmProblem title="The arm cannot be computed yet" errors={sum.arm.errors}>
+          Until then the joints that take their torque from the arm are not checked.
+        </ArmProblem>
+      )}
+      {sum.rows.length === 0 && (
+        <Notice kind="info" title="No joint has a gearbox">
+          Every joint of this arm is a servo, so there is no gearbox to check. To add one, pick a joint, press Change and choose the cycloidal gearbox.
         </Notice>
       )}
 
-      <Card title={`Joints: ${nGear} gearbox${nGear === 1 ? '' : 'es'}${nServo ? `, ${nServo} servo${nServo === 1 ? '' : 's'}` : ''}`}>
-        <p className="card-sub">Live check of the geometry stored for each cycloidal joint, with loads from the arm model unless a joint has that switch off. Servo joints show only the torque the servo must deliver. Click a row to open that joint in the inspector.</p>
-        {nGear === 0 && (
-          <Notice kind="info" title="No cycloidal joints">
-            Every joint of this arm is a servo, so there is no gearbox to check. Select a joint and set its drive to Cycloidal.
-          </Notice>
-        )}
-        <ResponsiveTable threshold={anyMotor ? 1180 : 980} className="joints-table">
-          <thead>
-            <tr>
-              <th scope="col">Joint</th>
-              <th scope="col" className="num">T_req / T_des<small>{nm}</small></th>
-              <th scope="col" className="num">Output bearing<small>load {u.sym('force')} · tilting moment {nm}</small></th>
-              <th scope="col">Geometry</th>
-              {anyMotor && <th scope="col">Ratio<small>current vs motor <InfoTip help={HELP.recRatio} label="Recommended ratio" /></small></th>}
-              {anyMotor && <th scope="col">Motor</th>}
-              <th scope="col">Verdict</th>
-              <th scope="col">Governing mode</th>
-              <th scope="col" className="util-col">Max utilization</th>
-              <th scope="col" className="num">Disc mass<small>{u.sym('mass')}</small></th>
-              <th scope="col"><span className="visually-hidden">Actions</span></th>
-            </tr>
-          </thead>
-          <tbody>
-            {lines.map((line) => {
-              const jn = state.arm.joints[line.i];
-              if (!jn) return null;
-              if (line.kind === 'servo') {
-                const sv = line.row;
-                return (
-                  <tr className={`is-servo is-clickable${selCls(sv.joint)}`} key={sv.joint} onClick={rowClick(sv.joint)}>
-                    <th scope="row" data-label="Joint">
-                      <JointTag joint={jn} index={line.i}>
-                        <button type="button" className="linkish strong" onClick={() => open(sv.joint, 'gearbox')} title="Open this joint in the inspector">J{line.i + 1}</button>
-                      </JointTag>
-                    </th>
-                    <td className="num" data-label="T_req / T_des">
-                      {sum.arm.valid ? <>{T(sv.Treq)} / {T(sv.Tdes)}<Cu>{nm}</Cu></> : DASH}
-                    </td>
-                    <td className="num" data-label="Output bearing">{DASH}</td>
-                    <td colSpan={anyMotor ? 7 : 5} className="servo-note" data-label="Note">
-                      {sv.motor && (() => { const c = motorChip(sv.motor); return <span title={c.title} className="servo-chip"><StatusChip kind={c.kind}>{c.word}</StatusChip>{' '}</span>; })()}
-                      Direct-drive servo, no gearbox check. Pick a servo rated for {sum.arm.valid ? u.fu('torque', sv.Treq, { fixed: true }) : DASH} continuous
-                      and {sum.arm.valid ? u.fu('torque', sv.Tdes, { fixed: true }) : DASH} peak
-                      {sum.arm.valid ? ` (static ${T(sv.Tstatic)} + dynamic ${T(sv.Tdyn)}).` : '.'}
-                    </td>
-                    <td className="act" data-label="" />
-                  </tr>
-                );
-              }
-              const row = line.row;
-              const kind = verdictKind(row.verdict);
-              const g = row.geometry;
-              const word = row.verdict === 'invalid' ? 'INVALID' : STATUS_WORD[kind];
+      {/* the explicit roles keep it a table for screen readers when narrow screens lay the rows out as cards */}
+      <table className="jtable" role="table">
+        <thead role="rowgroup">
+          <tr role="row">
+            <th role="columnheader" scope="col">Joint</th>
+            <th role="columnheader" scope="col">Status<small>and weakest point</small></th>
+            <th role="columnheader" scope="col">Torque<small>design, working</small></th>
+            <th role="columnheader" scope="col">Gearbox<small>ratio and pin circle</small></th>
+            <th role="columnheader" scope="col">Output bearing<small>load it must carry</small></th>
+            <th role="columnheader" scope="col"><span className="visually-hidden">Actions</span></th>
+          </tr>
+        </thead>
+        <tbody role="rowgroup">
+          {lines.map((line) => {
+            const joint = state.arm.joints[line.i];
+            if (!joint) return null;
+            const { row } = line;
+            const name = (
+              <th role="rowheader" scope="row">
+                <JointTag joint={joint} index={line.i} showDrive={false}>
+                  <button type="button" className="linkish strong" onClick={() => open(row.joint)} title="Open the details of this joint">J{line.i + 1}</button>
+                </JointTag>
+              </th>
+            );
+            if (line.kind === 'servo') {
+              const st = statuses[line.i];
               return (
-                <tr key={row.joint} className={`is-clickable${selCls(row.joint)}`} onClick={rowClick(row.joint)}>
-                  <th scope="row" data-label="Joint">
-                    <JointTag joint={jn} index={line.i} showDrive={false}>
-                      <button type="button" className="linkish strong" onClick={() => open(row.joint, 'gearbox')} title="Open this joint in the inspector">
-                        J{line.i + 1}
-                      </button>
-                    </JointTag>
-                  </th>
-                  <td className="num" data-label="T_req / T_des">
-                    {T(row.Treq)} / {T(row.Tdes)}<Cu>{nm}</Cu>
-                    <span className="tag">{row.loadsFromArm ? 'arm' : 'typed'}</span>
-                  </td>
-                  <td className="num" data-label="Output bearing">
-                    {sum.arm.valid
-                      ? <>
-                          {row.verticalAxis ? 'axial ' : 'radial '}
-                          {u.f('force', row.verticalAxis ? row.bearingAxial_N : row.bearingRadial_N, { fixed: true })}<Cu>{u.sym('force')}</Cu>
-                          {' · tilt '}{T(row.bearingTiltMoment_Nm)}<Cu>{nm}</Cu>
-                        </>
-                      : DASH}
-                  </td>
-                  <td data-label="Geometry">
-                    <span className="geo">
-                      {num(g.ratio, 0)}:1, D {u.fu('length', g.D, { dp: 1, trim: true })}, e {u.fu('length', g.e, { dp: 3 })}
-                      <small>K1 {Number.isFinite(g.K1) ? fixed(g.K1, 3) : DASH} · L {thickness(u, g.L)} · {g.discs} disc{g.discs > 1 ? 's' : ''}</small>
+                <tr role="row" key={row.joint} className={cls(row.joint, ' is-servo')} onClick={rowClick(row.joint)}>
+                  {name}
+                  <Cell label="Status" main={<StatusChip kind={st?.kind ?? 'neutral'}>{plainStatus(st)}</StatusChip>} />
+                  <Cell label="Design torque" main={armOk ? T(row.Tdes) : DASH}>
+                    {armOk && <span className="jt-sub">{u.f('torque', row.Treq, { fixed: true })} working</span>}
+                  </Cell>
+                  <td role="cell" colSpan={2} data-label="Servo" className="jt-servo">
+                    <span className="jt-sub">
+                      {armOk
+                        ? `Servo, no gearbox to check. It needs ${T(row.Treq)} continuous and ${T(row.Tdes)} peak (${T(line.row.Tstatic)} to hold, ${T(line.row.Tdyn)} to speed up).`
+                        : 'Servo, no gearbox to check.'}
                     </span>
                   </td>
-                  {anyMotor && <RatioCell zp={g.Zp} info={row.motor} />}
-                  {anyMotor && <MotorChipCell info={row.motor} />}
-                  <td data-label="Verdict"><StatusChip kind={kind}>{word}</StatusChip></td>
-                  <td data-label="Governing">
-                    {row.result.valid ? row.governing : <span className="muted">{u.text(row.result.errors[0] ?? 'invalid inputs')}</span>}
-                  </td>
-                  <td className="util-col" data-label="Max util.">
-                    {row.result.valid ? (
-                      <div className="util-cell">
-                        <UtilBar value={row.maxUtilization} kind={kind} label={`Max utilization ${util(row.maxUtilization)}`} />
-                        <span className="util-num">{util(row.maxUtilization)}</span>
-                      </div>
-                    ) : DASH}
-                  </td>
-                  <td className="num" data-label="Disc mass">
-                    {row.result.valid ? <>{u.f('mass', row.discMass_g, { dp: 0, fixed: true })}<Cu>{u.sym('mass')}</Cu></> : DASH}
-                  </td>
-                  <td className="act" data-label="">
-                    <Button size="sm" variant="primary" onClick={() => open(row.joint, 'design')} title="Open the Design Advisor for this joint and run it">Design</Button>
+                  <td role="cell" className="jt-act">
+                    <Button size="sm" variant="secondary" onClick={() => openSection('motor', row.joint)} title="Enter or change the torque ratings of this servo">Ratings</Button>
                   </td>
                 </tr>
               );
-            })}
-          </tbody>
-        </ResponsiveTable>
-      </Card>
+            }
+            const { result: r, geometry: g } = line.row;
+            const waiting = waits(line.row);
+            const motor = waiting ? null : line.row.motor;
+            const own = gearboxStatus(line.row.verdict, line.row.maxUtilization, null);
+            // the joint list says the same: a value of its own is wrong, or it waits for the arm
+            const st = (waiting || jointArmError(sum.arm.errors, line.i) ? statuses[line.i] : null) ?? own;
+            const ratio = motorRatio(g.Zp, motor);
+            return (
+              <tr role="row" key={row.joint} className={cls(row.joint)} onClick={rowClick(row.joint)}>
+                {name}
+                <Cell label="Status" className="jt-status" main={<StatusChip kind={st.kind}>{plainStatus(st)}</StatusChip>}>
+                  {!waiting && r.valid && <UtilBar value={line.row.maxUtilization} kind={own.kind} label={`Highest load ${util(line.row.maxUtilization)} of its limit`} />}
+                  {!waiting && <span className="jt-sub">{r.valid && r.governing ? plainName(r.governing) : u.text(plainError(r.errors[0] ?? 'Some values need fixing.'))}</span>}
+                  <MotorLine info={motor} />
+                </Cell>
+                <Cell label="Design torque" main={waiting ? DASH : T(row.Tdes)}>
+                  {!waiting && <span className="jt-sub">{u.f('torque', row.Treq, { fixed: true })} working</span>}
+                  {!waiting && !line.row.loadsFromArm && <span className="jt-sub" title="This joint does not follow the arm model (Loads section)">typed by hand</span>}
+                </Cell>
+                <Cell label="Gearbox" main={`${num(g.ratio, 0)}:1, ${u.fu('length', g.D, { dp: 1, trim: true })}`}>
+                  <span className="jt-sub">{g.discs} disc{g.discs > 1 ? 's' : ''} × {thickness(u, g.L)}{r.valid && `, ${u.fu('mass', line.row.discMass_g, { dp: 0, fixed: true })}`}</span>
+                  <span className="jt-sub">e {u.fu('length', g.e, { dp: 3 })}, K1 {Number.isFinite(g.K1) ? fixed(g.K1, 3) : DASH}</span>
+                  {ratio && <span className={`jt-sub jt-ratio${ratio.bad ? ' is-bad' : ''}`}>{u.text(ratio.text)}</span>}
+                </Cell>
+                <Cell label="Output bearing" main={armOk
+                  ? `${u.fu('force', line.row.verticalAxis ? line.row.bearingAxial_N : line.row.bearingRadial_N, { fixed: true })} ${line.row.verticalAxis ? 'axial' : 'radial'}`
+                  : DASH}>
+                  {armOk && <span className="jt-sub">{T(line.row.bearingTiltMoment_Nm)} tilting</span>}
+                </Cell>
+                <td role="cell" className="jt-act">
+                  <Button size="sm" variant={own.kind === 'ok' || waiting ? 'secondary' : 'primary'} onClick={() => design(row.joint)}
+                    title="Find the smallest gearbox that passes every check for this joint">Design</Button>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      <p className="summary-note">Click a joint to see its details. Design finds the smallest gearbox that passes every check. The disc mass counts all its discs.</p>
     </div>
   );
 }

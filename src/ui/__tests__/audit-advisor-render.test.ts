@@ -56,19 +56,20 @@ describe('audit: advisor cards show the design in the chosen units', () => {
     expect(t).not.toMatch(/\d\s?(mm|MPa|N·m)\b/);
   });
 
-  it('alternatives table: header units and cells agree, in metric and fully converted units', () => {
+  it('alternatives table: every value carries its unit, in metric and fully converted units', () => {
     for (const units of [METRIC, IMPERIAL, ALL]) {
       const html = render(units, () => createElement(Alternatives, { res: res.alternatives, onApply: () => {} }));
       const t = text(html);
       expect(t).not.toMatch(/NaN|undefined|Infinity/);
-      expect(t).toContain(`Housing OD ${units.length}`);
-      expect(t).toContain(`Mass ${units.mass}`);
       const row = (res.alternatives.oneDisc ?? res.alternatives.twoDisc)!;
       const f = units.length === 'in' ? 25.4 : 1;
       const dp = units.length === 'in' ? 3 : 0;
-      expect(t).toContain((row.housingOD / f).toFixed(dp));
-      // e column: 3 decimals in mm, 4 in inches (below 0.1 in) -- never rounded to the 1/1000 inch
-      expect(t).toContain((row.e / f).toFixed(units.length === 'in' ? 4 : 3));
+      expect(t).toContain(`${(row.housingOD / f).toFixed(dp)} ${units.length} housing, ${row.ratio}:1`);
+      expect(t).toContain(`Pin circle ${(row.D / f).toFixed(dp)} ${units.length}`);
+      // e: 3 decimals in mm, 4 in inches (below 0.1 in) -- never rounded to the 1/1000 inch
+      expect(t).toContain(`e ${(row.e / f).toFixed(units.length === 'in' ? 4 : 3)} ${units.length}`);
+      expect(t).toMatch(new RegExp(`bearing ${row.bearingName}; [\\d.]+ ${units.mass}`));
+      if (units.length === 'in') expect(t).not.toMatch(/\d\s?(mm|g)\b/);
     }
   });
 });
@@ -76,7 +77,7 @@ describe('audit: advisor cards show the design in the chosen units', () => {
 describe('audit: solver heat map axis follows the length unit', () => {
   const sol = solveMinimumSize(presetInputs('J3'));
   it('labels the D axis in the display unit and places ticks at the right D', () => {
-    for (const [units, label, firstTick] of [[METRIC, 'D, mm', '30'], [IMPERIAL, 'D, in', '1.25'], [ALL, 'D, in', '1.25']] as const) {
+    for (const [units, label, firstTick] of [[METRIC, 'Pin circle, mm', '30'], [IMPERIAL, 'Pin circle, in', '1.25'], [ALL, 'Pin circle, in', '1.25']] as const) {
       const html = render(units, () => createElement(Heat, { res: sol, curD: 70, curK1: 0.55 }));
       expect(html).toContain(`>${label}<`);
       const ticks = [...html.matchAll(/<text class="ch-axis" x="([\d.]+)" y="[\d.]+" text-anchor="middle">([\d.]+)<\/text>/g)].map((m) => ({ x: Number(m[1]), v: Number(m[2]) }));

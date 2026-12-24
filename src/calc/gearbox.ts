@@ -70,6 +70,19 @@ export function statusOf(util: number): CheckStatus {
   return util <= GREEN_LIMIT + EPS ? 'ok' : 'marginal';
 }
 
+/**
+ * A utilization as text: how much of its limit something uses, "95%". A value just over a threshold keeps a decimal
+ * ("85.3%", "100.1%"), so the text never reads as inside a limit it is over. '—' when it is not a number.
+ */
+export function utilText(util: number | null | undefined): string {
+  if (util == null || !Number.isFinite(util)) return '—';
+  if (util >= UTIL_CAP) return '> 9900%';
+  const pct = util * 100;
+  const whole = Math.round(pct);
+  const readsUnder = (limit: number) => util > limit + EPS && whole <= limit * 100;
+  return readsUnder(GREEN_LIMIT) || readsUnder(1) ? `${(Math.ceil(pct * 10 - 1e-6) / 10).toFixed(1)}%` : `${whole}%`;
+}
+
 export function discShareOf(discs: number, override: number | null | undefined): number {
   if (override != null && Number.isFinite(override) && override > 0) return override;
   return discs === 2 ? 0.55 : 1.0;
@@ -209,7 +222,7 @@ export function validateGearboxInputs(inp: GearboxInputs): { errors: string[]; w
 
     const Rp = inp.D / 2;
     const K1 = (inp.e * inp.Zp) / Rp;
-    if (K1 >= 1) errors.push(`K1 = e*Zp/Rp = ${K1.toFixed(2)} must be < 1 (profile degenerates)`);
+    if (K1 >= 1) errors.push(`K1 = e*Zp/Rp = ${K1.toFixed(2)} must be < 1 (profile degenerates): e must stay below ${mm(Rp / inp.Zp)} mm`);
     const dh = 2 * inp.rw + 2 * inp.e;
     const Rroot = Rp - inp.e - inp.rr;
     if (!(Rroot > 0)) errors.push('Outer pin circle is too small: lobe root radius <= 0');
@@ -257,7 +270,7 @@ export function validateGearboxInputs(inp: GearboxInputs): { errors: string[]; w
     if (inp.outerPin.construction === 'integral') {
       const c = integralSpecOf(inp.outerPin).rootClearance;
       if (c < ROOT_CLEARANCE_WARN) {
-        warnings.push(`Root clearance ${mm(c)} mm is below ${ROOT_CLEARANCE_WARN} mm: the disc's farthest reach nearly touches the ` +
+        warnings.push(`Root clearance ${mm(c)} mm is below ${ROOT_CLEARANCE_WARN} mm: the disc’s farthest reach nearly touches the ` +
           `housing wall, so a small profile or eccentricity error makes it rub. Use at least ${ROOT_CLEARANCE_WARN} mm (default ${DEFAULT_ROOT_CLEARANCE} mm).`);
       }
     }

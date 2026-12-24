@@ -231,7 +231,7 @@ describe('number formatting', () => {
     expect(hours(Infinity)).toBe('> 10⁹ h');
     expect(hours(4632.4)).toBe('4,632 h');
     expect(hours(2.5e6)).toBe('2.5 M h');
-    expect(util(99)).toBe('> 99');
+    expect(util(99)).toBe('> 9900%');
     expect(checkValue('cusp', Infinity, 'mm')).toBe('no convex lobe');
   });
 });
@@ -295,8 +295,8 @@ describe('Design Advisor option ranges are the same when typed, run, saved and i
     expect(validateAdvisorOptions(defaultAdvisorOptions())).toEqual({});
     const typed = { ...defaultAdvisorOptions(), Dmin: 5, Dmax: 500, minPinClearance: 25, altWindowMm: 150 };
     const e = validateAdvisorOptions(typed);
-    expect(e.Dmin).toBe('D min must be between 10 mm and 400 mm');
-    expect(e.Dmax).toBe('D max must be between 10 mm and 400 mm');
+    expect(e.Dmin).toBe('The smallest pin circle must be between 10 mm and 400 mm');
+    expect(e.Dmax).toBe('The largest pin circle must be between 10 mm and 400 mm');
     expect(e.minPinClearance).toMatch(/between 0 mm and 20 mm/);
     expect(e.altWindowMm).toMatch(/between 0 mm and 100 mm/);
     const c = clampAdvisorOptions(typed);

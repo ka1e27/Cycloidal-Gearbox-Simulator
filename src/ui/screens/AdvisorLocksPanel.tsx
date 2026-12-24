@@ -231,14 +231,14 @@ export function AdvisorLocksPanel({ slot, eff, chosen, running, canRun, onRun, o
   const outerLabel = (i: number) => {
     if (shoulder) {
       const s = SHOULDER_BOLT_OPTIONS[i];
-      return `${s.label} shoulder · ${s.thread}`;
+      return `${s.label} shoulder, ${s.thread} thread`;
     }
     if (standoffRing) {
       const s = OUTER_STANDOFF_OPTIONS[i];
-      return `${s.label} standoff · ${s.thread}`;
+      return `${s.label} standoff, ${s.thread} thread`;
     }
     const o = OUTER_PIN_OPTIONS[i];
-    return bolt ? `${o.bolt} · ${L(o.od, 1)} bushing, ${L(o.shank, 1)} shank` : `${L(o.od, 1)} solid pin`;
+    return bolt ? `${o.bolt}: ${L(o.od, 1)} bushing, ${L(o.shank, 1)} shank` : `${L(o.od, 1)} solid pin`;
   };
   // shoulder bolts are listed metric first, then inch, each by diameter
   const outerOrder = shoulder
@@ -248,11 +248,11 @@ export function AdvisorLocksPanel({ slot, eff, chosen, running, canRun, onRun, o
     : OUTER_PIN_OPTIONS.map((_, i) => i);
   const innerLabel = (i: number) => {
     const o = INNER_PIN_OPTIONS[i];
-    return standoff ? `${o.thread} · ${L(o.od, 1)} standoff, ${L(o.bore, 2)} bore` : `${L(o.od, 1)} solid pin`;
+    return standoff ? `${o.thread}: ${L(o.od, 1)} standoff, ${L(o.bore, 2)} bore` : `${L(o.od, 1)} solid pin`;
   };
   const bearingLabel = (i: number) => {
     const b = BEARINGS[i];
-    return `${b.name} · ${L(b.bore, 0)} × ${L(b.OD, 0)} × ${L(b.width, 0)}`;
+    return `${b.name}: ${L(b.bore, 0)} × ${L(b.OD, 0)} × ${L(b.width, 0)}`;
   };
 
   const outerSel = r.outerPin.kind === 'catalog' ? String(r.outerPin.index) : 'custom';
@@ -294,13 +294,13 @@ export function AdvisorLocksPanel({ slot, eff, chosen, running, canRun, onRun, o
     : eff.outerPin.construction === 'solid'
     ? `${L(c.outerPinOD, 1)} solid pin`
     : shoulder
-    ? `${L(c.outerPinOD, 3)} shoulder bolt${c.outerBolt ? ` · ${c.outerBolt}` : ''}`
+    ? `${L(c.outerPinOD, 3)} shoulder bolt${c.outerBolt ? `, ${c.outerBolt}` : ''}`
     : standoffRing
-    ? `${L(c.outerPinOD, 3)} standoff${c.outerBolt ? ` · ${c.outerBolt}` : ''}`
-    : `${c.outerBolt ?? 'bolt'} · ${L(c.outerPinOD, 1)} bushing, ${L(c.shankDia ?? 0, 1)} shank`);
+    ? `${L(c.outerPinOD, 3)} standoff${c.outerBolt ? `, ${c.outerBolt}` : ''}`
+    : `${c.outerBolt ?? 'bolt'}: ${L(c.outerPinOD, 1)} bushing, ${L(c.shankDia ?? 0, 1)} shank`);
   const innerChosen = c && (eff.innerPin.construction === 'solid'
     ? `${L(c.innerPinOD, 1)} solid pin`
-    : `${c.innerThread ?? ''} · ${L(c.innerPinOD, 1)} standoff, ${L(c.innerPinBore ?? 0, 2)} bore`);
+    : `${c.innerThread ? `${c.innerThread}: ` : ''}${L(c.innerPinOD, 1)} standoff, ${L(c.innerPinBore ?? 0, 2)} bore`);
   const chosenText: Record<LockVarKey, string | null> = {
     Zp: c ? `${num(c.ratio, 0)}:1 (Zp ${num(c.Zp, 0)})` : null,
     D: c ? L(c.D, 1) : null,
@@ -449,15 +449,11 @@ export function AdvisorLocksPanel({ slot, eff, chosen, running, canRun, onRun, o
   const anyError = LOCK_VAR_KEYS.some((k) => err(k)) || !!err('maxHousingOD');
 
   return (
-    <section className="card lv-card" aria-labelledby="lv-title">
-      <header className="card-head">
-        <h3 className="card-title" id="lv-title">Design variables</h3>
-        <span className="lv-count" aria-live="polite">{nLocked} of {LOCK_VAR_KEYS.length} locked</span>
-      </header>
+    <div className="lv-card" role="group" aria-label="Your own values">
       <p className="card-sub">
-        Lock a variable to your own value; the advisor then optimizes only the free ones, with the same checks and the same goal (smallest housing).
-        A free variable shows the advisor’s choice after a run.
+        Lock a value to keep it. The advisor then chooses only the free ones, and shows its choice here after a run.
       </p>
+      <span className="visually-hidden" aria-live="polite">{nLocked} of {LOCK_VAR_KEYS.length} locked</span>
 
       <div className="lv-table" role="list">
         {rows.map(({ k, name, sym, control }) => {
@@ -467,7 +463,7 @@ export function AdvisorLocksPanel({ slot, eff, chosen, running, canRun, onRun, o
           const w = locked && !e ? warn(k) : null;
           const ch = chosenText[k];
           return (
-            <div key={k} role="listitem" className={`lv-row${locked ? ' is-locked' : ''}${e ? ' has-error' : ''}${isRatio ? ' has-ratio-mode' : ''}`}>
+            <div key={k} role="listitem" className={`lv-row${locked ? ' is-locked' : !ch && !(isRatio && mode === 'motor') ? ' is-auto' : ''}${e ? ' has-error' : ''}${isRatio && plan.usable ? ' has-ratio-mode' : ''}`}>
               <div className="lv-name">
                 <span className="lv-name-text">{name}</span>
                 {sym && <span className="row-sym" aria-hidden="true">{sym}</span>}
@@ -504,7 +500,7 @@ export function AdvisorLocksPanel({ slot, eff, chosen, running, canRun, onRun, o
           );
         })}
 
-        <div role="listitem" className={`lv-row lv-row-limit${ls.limitOn ? ' is-locked' : ''}${err('maxHousingOD') ? ' has-error' : ''}`}>
+        <div role="listitem" className={`lv-row lv-row-limit${ls.limitOn ? ' is-locked' : ' is-auto'}${err('maxHousingOD') ? ' has-error' : ''}`}>
           <div className="lv-name">
             <span className="lv-name-text">Maximum housing OD</span>
             <span className="lv-opt">optional limit</span>
@@ -526,12 +522,12 @@ export function AdvisorLocksPanel({ slot, eff, chosen, running, canRun, onRun, o
           ? <Button variant="secondary" onClick={onCancel}>Cancel</Button>
           : <Button variant="primary" disabled={!canRun || anyError} onClick={onRun}>{hasResult ? 'Run again' : 'Run advisor'}</Button>}
         <Button variant="secondary" size="sm" icon="lock" onClick={() => updateLocks(slot, (s: AdvisorLockState) => lockAllToInputs(s, eff))}>
-          Lock all to current Gearbox values
+          Keep the current gearbox
         </Button>
         <Button variant="secondary" size="sm" icon="unlock" onClick={() => updateLocks(slot, unlockAll)}>Unlock all</Button>
       </div>
       {anyError && <p className="lv-foot-note">Fix the highlighted locked values to run the advisor.</p>}
-    </section>
+    </div>
   );
 }
 

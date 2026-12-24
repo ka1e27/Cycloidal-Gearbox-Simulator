@@ -28,11 +28,11 @@ describe('integral ring UI', () => {
   it('shows the integral fields, checks and notice instead of the bolt and bushing', () => {
     const html = render(session('integral', true), GearboxScreen);
     for (const t of ['Machined into housing', 'Tooth radius', 'Housing material', 'Root clearance', 'Tool radius', 'Largest that fits',
-      'Ring tooth root (integral)', 'Tool fillet clearance', 'the disc slides on the teeth', 'Set η 0.78', 'Ring root diameter',
-      'disc-ring-housing', 'Ring housing (integral teeth)', 'Ring housing mounting holes']) {
+      'Ring tooth bending', 'Tool fillet clearance', 'the disc slides on the teeth', 'Set η 0.78', 'Ring root diameter',
+      'disc-ring-housing', 'Ring housing (integral teeth)', 'Ring housing mounting holes', '18 ring teeth']) {
       expect(html, t).toContain(t);
     }
-    for (const t of ['Bolt shank diameter', 'Bolt yield strength', 'Bolt and bushing size', 'Outer bolt bending', 'Bushing material']) {
+    for (const t of ['Bolt shank diameter', 'Bolt yield strength', 'Bolt and bushing size', 'Outer pin bending', 'Bushing material', '18 outer pins']) {
       expect(html, t).not.toContain(t);
     }
   });
@@ -42,7 +42,7 @@ describe('integral ring UI', () => {
     const bolt = render(session('boltBushing', true), GearboxScreen);
     expect(bolt).not.toContain('the disc slides on the teeth');
     expect(bolt).not.toContain('disc-ring-housing');
-    expect(bolt).toContain('Outer bolt bending');
+    expect(bolt).toContain('Outer pin bending');
     expect(bolt).toContain('Bolt + bushing');
   });
 

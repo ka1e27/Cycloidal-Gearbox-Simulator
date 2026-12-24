@@ -111,7 +111,7 @@ export const HELP: Record<string, HelpEntry> = {
     formula: 'housing OD = D + 2·rr + 2·wall',
   },
   copyFrom: {
-    what: 'Copies every gearbox input from a joint preset or the SPEC defaults into the custom gearbox, as a starting point.',
+    what: 'Copies every gearbox input from a joint preset, or the default values, into the custom gearbox, as a starting point.',
     typical: 'Pick the preset closest to your load, then edit.',
   },
   stockThickness: {
@@ -301,12 +301,12 @@ export const HELP: Record<string, HelpEntry> = {
   },
   checkToothRoot: {
     title: 'Ring tooth root check',
-    what: 'The peak ring force on one machined tooth, treated as a short cantilever as long as the disc stack, bending and shearing it at its base (the chord where the tooth meets the housing wall).',
+    what: 'The peak ring force of one disc on a machined tooth. The stretch of tooth in front of that disc is treated as a short cantilever that bends and shears at its base (the chord where the tooth meets the housing wall).',
     why: 'An integral ring has no bolts to bend; instead each tooth must not crack at its root after millions of passes.',
     up: 'Higher stress from a higher design torque, a shorter tooth (thinner disc) or a narrower base.',
     down: 'Lower stress from a larger tooth radius, a thicker disc or two discs, or a larger pin circle.',
     typical: 'Usually far below the limit: the teeth are short and wide.',
-    formula: 'σb = 6·F·h / (Lt·b²), τ = 1.5·F / (Lt·b), σ = √(σb² + 3τ²) ≤ min(0.4·Sy, σf)',
+    formula: 'σb = 6·F·h / (L·b²), τ = 1.5·F / (L·b), σ = √(σb² + 3τ²) ≤ min(0.4·Sy, σf)',
   },
   checkToolFillet: {
     title: 'Tool fillet clearance check',
@@ -430,7 +430,7 @@ export const HELP: Record<string, HelpEntry> = {
     typical: 'CNC mill for aluminum discs; waterjet or laser for plate; SLS/MJF or FDM for printed prototypes.',
   },
   tolBacklash: {
-    what: 'Free play at the output: how far the output can be rocked back and forth by hand while the motor holds still. Shown in arcminutes (′): 1′ = 1/60 of a degree, 60′ = 1°.',
+    what: 'Free play at the output: how far the output can be rocked back and forth by hand while the motor holds still. Shown in arcminutes (′): 1′ = 1/60 of a degree, 60′ = 1°. “Most builds” is the 95th percentile (p95) of the simulated builds, “typical” is the median (p50).',
     why: 'Play shows up as wobble at the tool tip and as lost motion every time the joint reverses. It adds up over every joint of the arm, and the farther the tip is from the joint, the more it moves.',
     up: 'More slop at the tip and less precise positioning (it comes from bigger clearances, loose bolt holes or a coarser process).',
     down: 'A tighter arm. Use smaller clearances (with a tighter process so the disc still does not bind), reamed or dowel-fit pin holes, or a bigger pin circle, which spreads the same clearance over a longer lever.',
@@ -446,7 +446,7 @@ export const HELP: Record<string, HelpEntry> = {
   },
   tolInnerHoleClearance: {
     what: 'Extra diameter on each inner (output) pin hole in the disc, on top of 2·rw + 2·e. The DXF export cuts the holes with this same value.',
-    why: 'The output pins must roll round their holes freely even when the holes and pins are slightly off.',
+    why: 'The inner pins must roll round their holes freely even when the holes and pins are slightly off.',
     up: 'Easier assembly and no binding, but more backlash at the output.',
     down: 'Less backlash, but the pins can bind in their holes.',
     typical: '0.05 mm.',
@@ -501,16 +501,16 @@ export const HELP: Record<string, HelpEntry> = {
   },
   tolEccError: {
     what: 'How far the real eccentricity of the cam can be from the design value, plus or minus.',
-    why: 'A wrong eccentricity pushes the disc into the pins on one side and away on the other, and squeezes the output pins in their holes.',
+    why: 'A wrong eccentricity pushes the disc into the pins on one side and away on the other, and squeezes the inner pins in their holes.',
     up: 'More binding risk at the ring and the inner holes.',
     down: 'A disc that sits where the profile expects it.',
     typical: '0.01 mm for a turned or milled cam.',
   },
   tolInnerHolePosition: {
     what: 'How far each inner pin hole in the disc can land from its drawn position (the radius of the true-position zone).',
-    why: 'An off hole makes its output pin touch early, so the output turns less freely and one pin takes more load.',
+    why: 'An off hole makes its inner pin touch early, so the output turns less freely and one pin takes more load.',
     up: 'Needs more inner hole clearance, which adds backlash.',
-    down: 'Even output pins.',
+    down: 'Even inner pins.',
     typical: '0.02 mm CNC mill, 0.10 mm waterjet, 0.20 mm FDM.',
   },
   tolInnerPinDiaTol: {
@@ -535,8 +535,8 @@ export const HELP: Record<string, HelpEntry> = {
     typical: '1% (0.1% to 20%).',
   },
   tolTrials: {
-    what: 'How many random builds the Monte Carlo makes, each with its own set of errors drawn inside the tolerances.',
-    why: 'More builds give steadier p50 / p95 numbers.',
+    what: 'How many random builds the simulation (Monte Carlo) makes, each with its own set of errors drawn inside the tolerances.',
+    why: 'More builds give steadier numbers.',
     up: 'Steadier statistics, but a slower update.',
     down: 'Faster, noisier numbers.',
     typical: '1000 (about a quarter of a second in the background).',
@@ -717,9 +717,10 @@ export const HELP: Record<string, HelpEntry> = {
     what: 'Ready shows the arm as it usually sits (upper arm up, forearm out). Straight out shows the worst-case pose the torques are computed for.',
     typical: 'Ready.',
   },
-  cameraView: {
-    what: 'Turns the 3D view to a standard direction. It only changes how you look at the arm, not the arm or its loads.',
-    typical: 'Side, which matches the schematic. Drag the background to orbit freely.',
+  view3d: {
+    title: 'Moving the 3D arm',
+    what: 'Drag a joint to turn it. Drag the background to look around, and scroll or pinch to zoom. Click a joint to open its details.',
+    why: 'Hold Shift to snap a joint to 15° steps, or to slide the picture instead of turning it. The pose list and the camera buttons only change what you see: the gearbox checks always use the worst case.',
   },
   discTheta: {
     what: 'Input (motor) shaft angle for the disc drawing and the charts. It only changes the view, not the checks, which cover a full turn.',
@@ -799,11 +800,11 @@ export const HELP: Record<string, HelpEntry> = {
 
   // ------------------------------------------------------------------ Advisor
   target: {
-    what: 'How close to its limit any check may get in the advisor’s designs (1.0 = right at the limit).',
+    what: 'How close to its limit any check may get in the advisor’s designs (100% = right at the limit).',
     why: 'Margin covers manufacturing errors and loads you did not model.',
     up: 'Smaller gearboxes that run closer to their limits.',
     down: 'More margin, but bigger gearboxes.',
-    typical: '0.85. Range 0.70 to 1.00.',
+    typical: '85%, which is where a check turns green. Range 70% to 100%.',
   },
   advWall: {
     what: 'Housing wall thickness the advisor adds outside the outer pins when it ranks designs by size.',

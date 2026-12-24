@@ -1,8 +1,10 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import type { HelpEntry } from '../help';
+import { fieldError, plainError } from '../plainError';
 import { useU } from '../store';
 import { inputText, niceStep, type Quantity } from '../units';
 import { FieldRow } from './primitives';
+import { refocus } from './refocus';
 
 function showNum(v: number): string {
   return String(parseFloat(v.toPrecision(12)));
@@ -106,8 +108,8 @@ export function NumberField(p: NumberFieldProps) {
     a === b || (a != null && b != null && Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(a)));
   const modified = p.defaultValue !== undefined && !same(p.defaultValue, value);
 
-  const err = localErr ?? (p.error ? u.text(p.error) : null);
-  const warn = !err && p.warning ? u.text(p.warning) : null;
+  const err = localErr ?? (p.error ? u.text(fieldError(p.error)) : null);
+  const warn = !err && p.warning ? u.text(plainError(p.warning)) : null;
   const suffix = q ? u.sym(q) : p.unit;
   const defText = p.defaultValue == null ? 'empty' : `${toText(p.defaultValue)}${suffix ? ' ' + suffix : ''}`;
 
@@ -117,7 +119,11 @@ export function NumberField(p: NumberFieldProps) {
       className="nf-dot"
       title={`Changed from default (${defText}). Click to restore.`}
       aria-label={`${p.label} differs from its default. Restore default.`}
-      onClick={() => { setLocalErr(null); onChange(p.defaultValue ?? null); }}
+      onClick={() => {
+        setLocalErr(null);
+        onChange(p.defaultValue ?? null);
+        refocus(() => document.getElementById(id)); // the button goes away: the focus moves to its field
+      }}
     />
   ) : null;
 

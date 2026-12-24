@@ -2,7 +2,7 @@
 // drive tag and status dot, row actions (rename, move, remove), "+ Add joint", then Summary and Custom gearbox.
 // On narrow screens the same list becomes a strip of chips under the header (JointStrip).
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
-import { DRIVE_LABEL, MIN_JOINTS, MOTION_LABEL, jointLabel, type ArmJoint } from '../../calc';
+import { MIN_JOINTS, MOTION_LABEL, jointLabel, type ArmJoint } from '../../calc';
 import { Icon } from '../components/Icon';
 import { moveJoint, removeJoint } from '../armEdit';
 import { CUSTOM } from '../session';
@@ -10,30 +10,26 @@ import { useStore } from '../store';
 import { AddJoint } from '../screens/ArmScreen';
 import { MotionIcon } from '../viz/armSymbols';
 import { RENAME_EVENT } from './Inspector';
-import type { JointStatus } from './status';
+import { plainStatus, type JointStatus } from './status';
 import { useJointStatuses } from './useStatuses';
 import { useFixAvailable } from '../fixes';
 
-/** Tiny "fix available" mark on an amber / red joint when a single change fixes its gearbox. */
+/**
+ * Tiny "fix available" mark on an amber / red joint when a single change fixes its gearbox. A motor that only needs a
+ * current limit is no case for it: nothing is wrong with the gearbox.
+ */
 function FixMark({ slot, st }: { slot: string; st: JointStatus | undefined }) {
   const ok = useFixAvailable(slot);
-  if (!ok || !st || (st.kind !== 'marginal' && st.kind !== 'fail')) return null;
-  return <span className="rail-fixmark" title="A single change fixes this gearbox: open it to see the highlighted fields">FIX</span>;
+  if (!ok || !st || (st.kind !== 'marginal' && st.kind !== 'fail') || st.word === 'LIMIT CURRENT') return null;
+  return <span className="rail-fixmark" title="One change fixes this joint: open it to apply it">Fix</span>;
 }
 
-const STATUS_WORD_LOWER: Record<string, string> = { ok: 'ok', marginal: 'marginal', fail: 'fail', neutral: 'no check' };
+/** The status as one sign, for the collapsed list and the phone strip. The sign says it too, not only the colour. */
+export const STATUS_SIGN: Record<JointStatus['kind'], string> = { ok: '✓', marginal: '!', fail: '✕', neutral: '–' };
 
-function Dot({ st }: { st: JointStatus | undefined }) {
-  return <span className={`rail-dot dot-${st?.kind ?? 'neutral'}`} aria-hidden="true" />;
-}
-
-/** Short status for the collapsed rail and the narrow strip, so the colour never carries it alone: OK, !, FAIL, –. */
-export const STATUS_SHORT: Record<JointStatus['kind'], string> = { ok: 'OK', marginal: '!', fail: 'FAIL', neutral: '–' };
-
-function ShortStatus({ st, util, className }: { st: JointStatus | undefined; util?: boolean; className: string }) {
-  if (!st) return null;
-  const u = util && st.util != null ? ` ${st.util.toFixed(2)}` : '';
-  return <span className={`${className} st-${st.kind}`} aria-hidden="true">{STATUS_SHORT[st.kind]}{u}</span>;
+function StatusBadge({ st }: { st: JointStatus | undefined }) {
+  const kind = st?.kind ?? 'neutral';
+  return <span className={`st-badge st-${kind}`} aria-hidden="true">{STATUS_SIGN[kind]}</span>;
 }
 
 /** The row button of a joint (or the Arm item) by id, without putting the id into a CSS selector. */
@@ -43,20 +39,19 @@ function rowButton(list: HTMLElement | null, id: string): HTMLButtonElement | nu
   return null;
 }
 
-/** Status in words under the joint name (never colour alone): "■ MARGINAL 0.95", "■ SERVO OK", "■ MOTOR TOO WEAK". */
+/** Status in words under the joint name (never colour alone): "■ Near limit 95%", "■ OK 60%", "■ Motor too weak". */
 function RailStatus({ st }: { st: JointStatus | undefined }) {
   if (!st) return null;
-  const word = st.fromMotor ? `MOTOR ${st.word}` : st.word;
   return (
     <span className={`rail-st st-${st.kind}`} aria-hidden="true">
       <i className="st-sq" />
-      <span className="rail-st-word">{word}{st.util != null ? ` ${st.util.toFixed(2)}` : ''}</span>
+      <span className="rail-st-word">{plainStatus(st)}</span>
     </span>
   );
 }
 
 export function Rail() {
-  const { state, selectItem, setStage, patchWb, updateArm } = useStore();
+  const { state, selectItem, setStage, patchWb, updateArm, undoable } = useStore();
   const statuses = useJointStatuses();
   const joints = state.arm.joints;
   const sel = state.wb.sel;
@@ -66,7 +61,7 @@ export function Rail() {
   const [confirm, setConfirm] = useState<ArmJoint | null>(null);
   const [focusId, setFocusId] = useState<string | null>(null);
 
-  // keep keyboard focus on a row that moved (reordering re-renders the list)
+  // keep keyboard focus on a row that moved (reordering re-renders the list), and put it on a new one
   useEffect(() => {
     if (!focusId) return;
     rowButton(listRef.current, focusId)?.focus();
@@ -109,7 +104,7 @@ export function Rail() {
     // select a neighbour first so the inspector does not jump to the Arm item
     const next = joints[i + 1] ?? joints[i - 1];
     if (sel === j.id && next) selectItem(next.id);
-    updateArm((x) => removeJoint(x, j.id));
+    undoable(`${jointLabel(j, i)} is removed.`, () => updateArm((x) => removeJoint(x, j.id)));
     setConfirm(null);
     // the removed row had the focus: hand it to the row that is selected now (the neighbour, or the one that was)
     setFocusId(sel === j.id ? (next?.id ?? 'arm') : rowIds.includes(sel) ? sel : 'arm');
@@ -122,7 +117,7 @@ export function Rail() {
   return (
     <nav className={`rail${collapsed ? ' is-collapsed' : ''}`} aria-label="Joints">
       <div className="rail-head">
-        <h2 className="rail-title">Joints</h2>
+        <h2 className="rail-title">Your arm</h2>
         <button type="button" className="icon-btn rail-collapse" aria-pressed={collapsed}
           aria-label={collapsed ? 'Expand the joint list' : 'Collapse the joint list'} title={collapsed ? 'Expand' : 'Collapse'}
           onClick={() => patchWb({ railCollapsed: !collapsed })}>
@@ -133,9 +128,9 @@ export function Rail() {
         <li className={`rail-row rail-row-arm${sel === 'arm' ? ' is-sel' : ''}`}>
           <button type="button" className="rail-main" data-row="arm" aria-current={sel === 'arm' ? 'true' : undefined}
             tabIndex={sel === 'arm' || !rowIds.includes(sel) ? 0 : -1} onKeyDown={onRowKey('arm')} onClick={() => selectItem('arm')}
-            title="Arm: payload, service factor, totals and the torque table" aria-label="Arm settings and torque table">
-            <span className="rail-pos mono" aria-hidden="true">ARM</span>
-            {!collapsed && <span className="rail-name">Arm <span className="muted">· {joints.length} DOF</span></span>}
+            title="Payload, service factor, totals and the torque table" aria-label="Arm settings and torque table">
+            <span className="rail-ico" aria-hidden="true"><Icon name="arm" size={17} /></span>
+            {!collapsed && <span className="rail-text"><span className="rail-name">Arm settings</span><span className="rail-sub">Payload, safety, all torques</span></span>}
           </button>
         </li>
         {joints.map((j, i) => {
@@ -147,19 +142,18 @@ export function Rail() {
             <li key={j.id} className={`rail-row${isSel ? ' is-sel' : ''}`}>
               <button type="button" className="rail-main" data-row={j.id} aria-current={isSel ? 'true' : undefined} tabIndex={isSel ? 0 : -1}
                 onKeyDown={onRowKey(j.id)} onClick={() => selectItem(j.id)} title={`${tip}. Alt+↑/↓ moves it, F2 renames.`}
-                aria-label={`J${i + 1} ${name}, ${MOTION_LABEL[j.motion]}, ${DRIVE_LABEL[j.drive]}, status ${st ? `${st.word.toLowerCase()}` : STATUS_WORD_LOWER.neutral}`}>
+                aria-label={`J${i + 1} ${name}, ${MOTION_LABEL[j.motion].toLowerCase()} joint, ${j.drive === 'servo' ? 'servo' : 'gearbox'}, ${plainStatus(st)}`}>
                 <span className="rail-pos mono">J{i + 1}</span>
                 <MotionIcon motion={j.motion} size={18} />
-                {collapsed ? <><Dot st={st} /><ShortStatus st={st} className="rail-short" /></> : (
+                {collapsed ? <StatusBadge st={st} /> : (
                   <span className="rail-text">
-                    {/* the FIX mark sits after the name, so the status line below always has room for "MARGINAL 0.95" */}
                     <span className="rail-line1">
                       <span className="rail-name">{name}</span>
                       {j.drive === 'cycloidal' && <FixMark slot={j.id} st={st} />}
                     </span>
                     <span className="rail-meta">
-                      <span className={`rail-tag${j.drive === 'servo' ? ' is-servo' : ''}`}>{j.drive === 'servo' ? 'servo' : 'gear'}</span>
                       <RailStatus st={st} />
+                      <span className="rail-tag">{j.drive === 'servo' ? 'servo' : 'gearbox'}</span>
                     </span>
                   </span>
                 )}
@@ -176,21 +170,21 @@ export function Rail() {
       </ul>
       {!collapsed && (
         <div className="rail-add">
-          <AddJoint compact onAdded={(id) => selectItem(id)} />
+          <AddJoint compact onAdded={(id) => { selectItem(id); setFocusId(id); }} />
         </div>
       )}
       <ul className="rail-list rail-extra">
         <li className={`rail-row${state.wb.stage === 'summary' ? ' is-stage' : ''}`}>
           <button type="button" className="rail-main" onClick={() => { setStage('summary'); patchWb({ mobile: 'summary' }); }}
             aria-pressed={state.wb.stage === 'summary'} title="Every joint side by side in the stage" aria-label="Summary of all joints">
-            <span className="rail-pos mono" aria-hidden="true">Σ</span>
+            <span className="rail-ico" aria-hidden="true"><Icon name="table" size={16} /></span>
             {!collapsed && <span className="rail-name">Summary</span>}
           </button>
         </li>
         <li className={`rail-row${sel === CUSTOM ? ' is-sel' : ''}`}>
           <button type="button" className="rail-main" aria-current={sel === CUSTOM ? 'true' : undefined} onClick={() => selectItem(CUSTOM)}
             title="A standalone gearbox with your own geometry and torques" aria-label="Custom gearbox">
-            <span className="rail-pos mono" aria-hidden="true">C</span>
+            <span className="rail-ico" aria-hidden="true"><Icon name="gear" size={16} /></span>
             {!collapsed && <span className="rail-name">Custom gearbox</span>}
           </button>
         </li>
@@ -263,7 +257,7 @@ function RemoveDialog({ joint: j, index: i, onCancel, onConfirm }: { joint: ArmJ
         <h2 id={`${id}-t`} className="dialog-title">Remove {label}?</h2>
         <p className="dialog-text">
           {j.drive === 'cycloidal' && 'Its gearbox inputs and Design Advisor settings are deleted too. '}
-          The link after it goes with it, so the previous joint then connects to the next one. Export a JSON first if you may want it back.
+          The link after it goes with it, so the previous joint then connects to the next one. You can undo this.
         </p>
         <div className="dialog-actions">
           <button type="button" className="btn btn-secondary btn-md" onClick={onCancel} autoFocus>Keep it</button>
@@ -285,22 +279,20 @@ export function JointStrip() {
     const el = ref.current?.querySelector<HTMLElement>('.is-sel');
     try { el?.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch { /* old browsers */ }
   }, [sel]);
-  const chip = (id: string, text: string, aria: string, st?: JointStatus, extra?: React.ReactNode) => (
+  const chip = (id: string, text: string, aria: string, st?: JointStatus) => (
     <button key={id} type="button" className={`strip-chip${sel === id ? ' is-sel' : ''}`} aria-current={sel === id ? 'true' : undefined}
       onClick={() => selectItem(id)} aria-label={aria} title={st?.text ?? aria}>
-      {extra}
-      <span className="mono">{text}</span>
-      {st && <Dot st={st} />}
-      <ShortStatus st={st} util className="strip-st" />
+      {text}
+      {st && <StatusBadge st={st} />}
     </button>
   );
   return (
     <div className="joint-strip" ref={ref} role="group" aria-label="Select a joint">
       {chip('arm', 'Arm', 'Arm settings and torque table')}
-      {joints.map((j, i) => chip(j.id, `J${i + 1}`, `J${i + 1} ${j.name.trim() || MOTION_LABEL[j.motion].toLowerCase()}, ${statuses[i]?.word.toLowerCase() ?? ''}`,
-        statuses[i], <MotionIcon motion={j.motion} size={14} />))}
+      {joints.map((j, i) => chip(j.id, `J${i + 1}`,
+        `J${i + 1} ${j.name.trim() || MOTION_LABEL[j.motion].toLowerCase()}, ${plainStatus(statuses[i])}`, statuses[i]))}
       {chip(CUSTOM, 'Custom', 'Custom gearbox')}
-      <button type="button" className="strip-chip strip-add" onClick={() => openSection('armSettings', 'arm')} aria-label="Add a joint (opens the Arm item)">+ Joint</button>
+      <button type="button" className="strip-chip strip-add" onClick={() => openSection('armSettings', 'arm')} aria-label="Add a joint (opens the arm settings)">+ Joint</button>
     </div>
   );
 }

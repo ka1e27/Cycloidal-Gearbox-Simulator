@@ -23,30 +23,18 @@
 }
 
 /* Status dots: slightly larger and with a soft glow for fail/marginal */
-.rail-dot,
 .st-sq {
   width: 10px;
   height: 10px;
   border-radius: 2px;
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 12%, transparent);
 }
-.dot-fail,
 .st-fail .st-sq {
   box-shadow: 0 0 0 1px var(--bad), 0 0 6px color-mix(in srgb, var(--bad) 40%, transparent);
 }
-.dot-marginal,
 .st-marginal .st-sq {
   box-shadow: 0 0 0 1px var(--warn), 0 0 6px color-mix(in srgb, var(--warn) 35%, transparent);
 }
-
-/* Inspector badge: more presence */
-.insp-badge {
-  border-radius: 0 4px 4px 0;
-  box-shadow: 0 1px 0 color-mix(in srgb, var(--shadow-ink) 6%, transparent);
-}
-.insp-badge-ok { border-left-width: 4px; }
-.insp-badge-marginal { border-left-width: 4px; }
-.insp-badge-fail { border-left-width: 4px; }
 
 /* Cards and panels: gentle elevation (a dark shadow in both themes: --ink is near-white in dark mode, which glowed).
    No hover lift: cards are not clickable, and the inspector's sections are flat. */
@@ -61,10 +49,7 @@
   box-shadow: none;
 }
 
-/* Header title: subtle accent underline on the word "Simulator" feel */
-.tb-title {
-  letter-spacing: -0.01em;
-}
+/* Header title: a small accent square after the name */
 .tb-title::after {
   content: '';
   display: inline-block;
@@ -111,6 +96,8 @@
 /* Mobile strip chips: clearer selection */
 .strip-chip.is-sel {
   background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+  color: var(--ink);
   border-color: var(--accent);
   box-shadow: 0 0 0 1px var(--accent);
+  font-weight: 600;
 }

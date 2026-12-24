@@ -5,6 +5,7 @@ import {
   discStockFor, motorUtilization, presetInputs, recommendRatio, suggestFixes, suggestFixesAsync,
   type Fix, type FixReport, type GearboxInputs, type MotorSpec, type WorkerResponse,
 } from '../index';
+import { rescaleEForZp } from '../motor';
 import { createWorkerHandler } from '../workerCore';
 
 const T = 0.85;
@@ -213,9 +214,60 @@ describe('fix engine', () => {
     const K1 = (inp.e * inp.Zp) / (inp.D / 2);
     expect((f.patch.e! * f.toValue!) / (inp.D / 2)).toBeCloseTo(K1, 3);
     expect(f.passesTarget).toBe(true);
-    expect(f.sideEffects[0]).toMatch(/recommended/);
+    expect(f.sideEffects[0]).toMatch(/recommended .*; the joint gets slower$/); // a higher ratio
     // no motor given: the same design needs nothing
     expect(suggestFixes(inp).needed).toBe(false);
+  });
+
+  it('a motor that carries its torque without margin does not hold a gearbox fix back; one that falls short does', () => {
+    const at = (Zp: number): GearboxInputs => { const p = { ...presetInputs('J2'), Treq: 5.87, Tdes: 8.81 }; return { ...p, Zp, e: (p.e * p.Zp) / Zp }; };
+    const motor: MotorSpec = { Tpeak_Nm: 0.45, efficiency: 0.85 };
+    // 24:1, the recommended ratio: the motor is at 96%, the gearbox just above 85%
+    const ok = suggestFixes(at(25), { motor });
+    expect(ok.motorUtil!).toBeGreaterThan(0.85);
+    expect(ok.motorUtil!).toBeLessThanOrEqual(1);
+    const pass = ok.fixes.filter((f) => f.passesTarget);
+    expect(pass.length).toBeGreaterThan(0);
+    for (const f of pass) {
+      expect(f.field).not.toBe('Zp');
+      expect(f.gearboxUtil).toBeLessThanOrEqual(0.85);
+      expect(full({ ...at(25), ...f.patch }).maxUtilization).toBeCloseTo(f.gearboxUtil, 6);
+      expect(f.newMaxUtil).toBeCloseTo(ok.motorUtil!, 6);
+    }
+    // 17:1: the motor falls short, so the same changes only help
+    const short = suggestFixes(at(18), { motor });
+    expect(short.motorUtil!).toBeGreaterThan(1);
+    expect(short.fixes.some((f) => f.passesTarget)).toBe(false);
+    expect(short.fixes.some((f) => f.field !== 'Zp' && f.gearboxUtil <= 0.85)).toBe(true);
+    // without a motor both numbers are the gearbox's
+    for (const f of suggestFixes(at(18)).fixes) expect(f.gearboxUtil).toBe(f.newMaxUtil);
+  });
+
+  it('motor strong enough but too slow: the recommended ratio, or the lowest above it that the gearbox carries', () => {
+    const inp = { ...presetInputs('J2'), Treq: 5.87, Tdes: 8.81 };
+    const motor: MotorSpec = { Tpeak_Nm: 1.26, maxSpeed_rpm: 300, requiredSpeed_degps: 120, efficiency: 0.85 };
+    expect(motorUtilization(inp, motor, inp.Zp)!).toBeGreaterThan(1); // 17:1 turns at 106 deg/s
+    const zp = (m: MotorSpec) => suggestFixes(inp, { motor: m }).fixes.find((x) => x.field === 'Zp')!;
+    const f = zp(motor);
+    expect(f.toValue).toBe(16); // 300 rpm / 15 = 120 deg/s
+    expect(f.direction).toBe('down');
+    expect(motorUtilization(inp, motor, 16)!).toBeLessThanOrEqual(0.85);
+    expect(motorUtilization(inp, motor, 17)!).toBeGreaterThan(1);
+    expect(f.sideEffects[0]).toBe('the motor’s recommended 11:1 is harder on this gearbox; the joint gets faster');
+    // the gearbox holds with it, and with nothing lower
+    const at = (Zp: number) => full({ ...inp, Zp, e: rescaleEForZp(inp, Zp)!.e }).maxUtilization;
+    expect(f.gearboxUtil).toBeLessThanOrEqual(1);
+    expect(at(16)).toBeCloseTo(f.gearboxUtil, 6);
+    expect(at(15)).toBeGreaterThan(1);
+    expect(recommendRatio(inp, motor).Zp).toBe(12);
+    // a gearbox with room takes the recommended ratio, which leaves the joint the most speed
+    const room = { ...presetInputs('J4') };
+    const easy = suggestFixes(room, { motor }).fixes;
+    expect(easy).toHaveLength(1);
+    expect(easy[0]).toMatchObject({ field: 'Zp', toValue: 12, passesTarget: true });
+    expect(easy[0].sideEffects[0]).toBe('the motor’s recommended ratio; the joint gets faster');
+    // no ratio is offered when each one that is fast enough would overload the gearbox: it needs a new design
+    expect(zp({ ...motor, requiredSpeed_degps: 163 })).toBeUndefined();
   });
 
   it('the motor ratio fix stays inside the advisor Zp range (12..26), like the recommendation', () => {

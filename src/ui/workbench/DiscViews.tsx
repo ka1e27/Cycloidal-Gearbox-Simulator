@@ -48,12 +48,14 @@ export function DiscAndCharts({ model, layout = 'cards' }: { model: GearboxModel
   const { deg, setDeg, setPlaying } = useDiscTheta();
   const r = model.result;
   const { drawing, pins, peak } = useDiscAt(model, deg);
+  const teeth = !!r.derived.integral; // a machined ring has teeth instead of pins
+  const pin = teeth ? 'ring tooth' : 'outer pin';
   const Rp = r.derived.Rp;
   const rr = model.inputs.rr;
 
   return (
     <div className={`disc-and-charts is-${layout}`}>
-      <Card title="Disc at input angle θ" subtitle="Ring frame. The disc turns by −θ/Zc and sits off-centre by the eccentricity e." className="dac-disc">
+      <Card title="The disc as the motor turns" subtitle="One turn of the motor moves the disc back by one lobe. Colour shows how hard each pin is pressed." className="dac-disc">
         <div className="disc-layout">
           <div className="disc-fig">
             <DiscSvg drawing={drawing} peak={peak} theme={resolvedTheme} Rp={Rp} rr={rr} />
@@ -64,8 +66,8 @@ export function DiscAndCharts({ model, layout = 'cards' }: { model: GearboxModel
             <DataTable
               columns={1}
               rows={[
-                { label: model.result.derived.integral ? 'Loaded ring teeth' : 'Loaded outer pins', value: `${pins ? pins.filter((p) => p.loaded).length : DASH} of ${pins?.length ?? DASH}` },
-                { label: 'Largest pin force now', value: drawing ? u.fu('force', drawing.maxForce, { dp: 0 }) : DASH },
+                { label: teeth ? 'Loaded ring teeth' : 'Loaded outer pins', value: `${pins ? pins.filter((p) => p.loaded).length : DASH} of ${pins?.length ?? DASH}` },
+                { label: `Largest ${teeth ? 'tooth' : 'pin'} force now`, value: drawing ? u.fu('force', drawing.maxForce, { dp: 0 }) : DASH },
                 { label: 'Eccentricity e', value: u.fu('length', model.inputs.e, { dp: 3 }) },
               ]}
             />
@@ -73,12 +75,12 @@ export function DiscAndCharts({ model, layout = 'cards' }: { model: GearboxModel
         </div>
       </Card>
       <div className="dac-charts">
-        <Card title="Force on each outer pin" subtitle={`At θ = ${num(deg, 0)}°, design torque. Pins are numbered around the ring.`}>
-          <PinForceChart pins={pins} peak={peak} theme={resolvedTheme} thetaDeg={deg} />
+        <Card title={`Force on each ${pin}`} subtitle={`At this angle (θ = ${num(deg, 0)}°) and the design torque. ${teeth ? 'Teeth' : 'Pins'} are numbered around the ring.`}>
+          <PinForceChart pins={pins} peak={peak} theme={resolvedTheme} thetaDeg={deg} teeth={teeth} />
         </Card>
         <Card
-          title="Peak ring contact pressure over one revolution"
-          subtitle="Highest contact pressure over all pins against the input angle. Click or drag the chart to move θ."
+          title="Highest contact pressure over one motor turn"
+          subtitle={`On the busiest ${pin}. Click or drag the chart to turn the motor.`}
         >
           <SweepChart sweep={r.sweep} thetaDeg={deg} onTheta={(d) => { setPlaying(false); setDeg(d); }} />
         </Card>
@@ -87,7 +89,7 @@ export function DiscAndCharts({ model, layout = 'cards' }: { model: GearboxModel
   );
 }
 
-/** Inspector preview: a small disc at the shared θ, the slider, and "Open in stage". */
+/** Inspector preview: a small disc at the shared θ, the slider, and a button to the large view. */
 export function DiscPreview({ model, onOpenStage }: { model: GearboxModel; onOpenStage: () => void }) {
   const { resolvedTheme, u } = useStore();
   const { deg } = useDiscTheta();
@@ -102,10 +104,9 @@ export function DiscPreview({ model, onOpenStage }: { model: GearboxModel; onOpe
       <div className="disc-preview-side">
         <ThetaControls id="theta-insp" />
         <p className="small muted">
-          {pins ? pins.filter((p) => p.loaded).length : DASH} of {pins?.length ?? DASH} pins loaded · largest {drawing ? u.fu('force', drawing.maxForce, { dp: 0 }) : DASH}
+          {pins ? pins.filter((p) => p.loaded).length : DASH} of {pins?.length ?? DASH} pins carry load. The busiest takes {drawing ? u.fu('force', drawing.maxForce, { dp: 0 }) : DASH}.
         </p>
-        <Button size="sm" variant="primary" iconAfter="arrow" onClick={onOpenStage}>Open in stage</Button>
-        <p className="small muted">The stage shows the disc large with the pin-force and contact-pressure charts.</p>
+        <Button size="sm" variant="primary" onClick={onOpenStage}>Show it large, with charts</Button>
       </div>
     </div>
   );

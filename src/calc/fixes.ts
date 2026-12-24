@@ -27,7 +27,7 @@
 import {
   BEARINGS, INNER_PIN_OPTIONS, OUTER_PIN_OPTIONS, ADVISOR_D_MAX, ZW_OPTIONS, outerStandoffFor, outerStandoffsOf, shoulderBoltFor, shoulderBoltsOf,
 } from './catalog';
-import { checkGearbox, GREEN_LIMIT, innerPinSupportOf, UTIL_CAP } from './gearbox';
+import { checkGearbox, GREEN_LIMIT, innerPinSupportOf, UTIL_CAP, utilText } from './gearbox';
 import {
   MATERIALS, SPEC_STEEL, STANDOFF_MATERIAL_IDS, STANDOFF_MATERIAL_LABEL, discStockFor, materialProps, outerStandoffSpecOf, sameMaterialProps,
   standoffGalls, standoffMaterialProps, type MaterialProps, type StandoffMaterialId,
@@ -95,13 +95,19 @@ export interface Fix {
   /** Numeric values (mm) for D, e, L; the count for discs, Zw and Zp; null for a choice */
   fromValue: number | null;
   toValue: number | null;
-  /** Short button text, e.g. "▲ D → 92 mm", "2 discs", "Disc → Aluminum 7075-T6" */
+  /** Short button text in plain words, e.g. "Pin circle 92 mm", "Two discs", "Disc: Aluminum 7075-T6" */
   short: string;
   /** Max utilization after the change, full resolution (the motor check included when a motor is given) */
   newMaxUtil: number;
+  /** The same for the gearbox's own checks, without the motor */
+  gearboxUtil: number;
   /** The check that governs after the change (label) and its id */
   governing: string;
   governingId: FixCheckId | null;
+  /**
+   * The gearbox is at or under the target. So is the motor for the ratio fix; for any other change, which cannot help the
+   * motor, it only has to carry its torque (at or under 1.0): the recommended ratio often leaves it above 0.85.
+   */
   passesTarget: boolean;
   /** Every check at or under 1.0 */
   passesLimit: boolean;
@@ -170,7 +176,6 @@ function trim(v: number, dp: number): string {
   return String(parseFloat(v.toFixed(dp)));
 }
 const mm = (v: number, dp = 2) => `${trim(v, dp)} mm`;
-const util2 = (u: number) => (Number.isFinite(u) ? u.toFixed(2) : '—');
 
 function statusOfUtil(u: number): CheckStatus {
   if (!(u <= 1 + EPS)) return 'fail';
@@ -357,14 +362,14 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
       side.push(`inner pin circle radius ${trim(d0.Rw, 1)} → ${trim(d1.Rw, 1)} mm`);
     }
     if (at.discMaterial.kind === 'polymer' && inputs.discMaterial.kind !== 'polymer') side.push('polymer disc: creep and heat warnings apply');
-    if (gov !== govId && gov) side.push(`now limited by ${(labels.get(gov) ?? '').toLowerCase()} (${util2(e.all)})`);
+    if (gov !== govId && gov) side.push(`now limited by ${(labels.get(gov) ?? '').toLowerCase()} (${utilText(e.all)})`);
     const sizeCost = Math.max(0, d1.housingOD - d0.housingOD) / d0.housingOD + Math.max(0, s1 - s0) / s0;
     const massCost = r0.mass.total_g > 0 ? Math.max(0, dm) / r0.mass.total_g : 0;
     return {
       field: cand.field, label: cand.label, direction: cand.direction, from: cand.from, to: cand.to,
       fromValue: cand.fromValue, toValue: cand.toValue, short: cand.short,
-      newMaxUtil: e.all, governing: gov ? labels.get(gov) ?? '' : '', governingId: gov,
-      passesTarget: e.all <= target + EPS, passesLimit: e.all <= 1 + EPS,
+      newMaxUtil: e.all, gearboxUtil: e.gb, governing: gov ? labels.get(gov) ?? '' : '', governingId: gov,
+      passesTarget: e.gb <= target + EPS && (mu ?? 0) <= (cand.field === 'Zp' ? target : 1) + EPS, passesLimit: e.all <= 1 + EPS,
       patch: cand.patch, sideEffects: side, improves, checkUtils,
       ...(cand.exactMin !== undefined ? { exactMin: cand.exactMin } : {}),
       cost: cand.changeCost + sizeCost + 0.5 * massCost,
@@ -487,7 +492,7 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
         const ev = eFor(v);
         const f = finish({
           field: 'D', label: 'Pin circle D', direction: 'up', from: mm(D, 2), to: mm(v, 1), fromValue: D, toValue: v,
-          short: `▲ D → ${mm(v, 1)}`, patch: { D: v, e: ev }, changeCost: 0.5 * (v - D) / D,
+          short: `Pin circle ${mm(v, 1)}`, patch: { D: v, e: ev }, changeCost: 0.5 * (v - D) / D,
         }, at(r.k));
         if (f) {
           f.sideEffects.unshift(`D ${trim(D, 2)} → ${trim(v, 1)} mm, e ${trim(inputs.e, 3)} → ${trim(ev, 3)} mm to keep K1 ${K1.toFixed(2)}`);
@@ -521,7 +526,7 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
         const v = val(r.k);
         const f = finish({
           field: 'e', label: 'Eccentricity e', direction: dir === 1 ? 'up' : 'down', from: mm(e, 3), to: mm(v, 3),
-          fromValue: e, toValue: v, short: `${dir === 1 ? '▲' : '▼'} e → ${mm(v, 2)}`, patch: { e: v },
+          fromValue: e, toValue: v, short: `Eccentricity ${mm(v, 2)}`, patch: { e: v },
           changeCost: 0.5 * Math.abs(v - e) / e,
         }, at(r.k));
         if (f) found.push(f);
@@ -553,7 +558,7 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
         const isStock = stock.some((s) => Math.abs(s - v!) < 1e-9);
         push(finish({
           field: 'L', label: 'Disc thickness L', direction: 'up', from: mm(L, 3), to: mm(v, 3), fromValue: L, toValue: v,
-          short: `▲ L → ${mm(v, 3)}${isStock ? '' : ' (custom)'}`, patch: { L: v }, changeCost: 0.5 * (v - L) / L, exactMin,
+          short: `Disc thickness ${mm(v, 3)}${isStock ? '' : ' (custom)'}`, patch: { L: v }, changeCost: 0.5 * (v - L) / L, exactMin,
         }, { ...inputs, L: v }));
       }
     }
@@ -565,7 +570,7 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
       note('discs', coarse(at));
       push(finish({
         field: 'discs', label: 'Number of discs', direction: 'up', from: '1', to: '2', fromValue: 1, toValue: 2,
-        short: '2 discs', patch: { discs: 2 }, changeCost: 0.3,
+        short: 'Two discs', patch: { discs: 2 }, changeCost: 0.3,
       }, at));
     }
     yield progress('discs');
@@ -586,7 +591,7 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
         const v = val(r.k);
         const f = finish({
           field: 'rr', label: 'Tooth radius rr', direction: dir === 1 ? 'up' : 'down', from: mm(rr, 2), to: mm(v, 2),
-          fromValue: rr, toValue: v, short: `${dir === 1 ? '▲' : '▼'} teeth rr → ${mm(v, 2)}`, patch: { rr: v },
+          fromValue: rr, toValue: v, short: `Tooth radius ${mm(v, 2)}`, patch: { rr: v },
           changeCost: 0.25 * Math.abs(v - rr) / rr,
         }, at(r.k));
         if (f) found.push(f);
@@ -607,7 +612,7 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
           field: 'rr', label: 'Shoulder bolt size', direction: 'up',
           from: curSb ? `${curSb.label} shoulder (${curSb.thread})` : `${mm(2 * inputs.rr)} shoulder`, to: `${p.label} shoulder (${p.thread})`,
           fromValue: 2 * inputs.rr, toValue: p.dia,
-          short: `▲ shoulder bolts → ${p.label} (${p.thread})`, patch: { rr: p.dia / 2 },
+          short: `Shoulder bolts ${p.label} (${p.thread})`, patch: { rr: p.dia / 2 },
           changeCost: 0.25 + 0.25 * (p.dia - 2 * inputs.rr) / (2 * inputs.rr),
         }, { ...inputs, rr: p.dia / 2 }));
       }
@@ -627,7 +632,7 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
           field: 'rr', label: 'Outer standoff size', direction: 'up',
           from: cur ? `${cur.label} standoff (${cur.thread})` : `${mm(2 * inputs.rr)} standoff`, to: `${p.label} standoff (${p.thread})`,
           fromValue: 2 * inputs.rr, toValue: p.od,
-          short: `▲ standoffs → ${p.label} (${p.thread})`, patch: patchOf(p),
+          short: `Outer standoffs ${p.label} (${p.thread})`, patch: patchOf(p),
           changeCost: 0.25 + 0.25 * (p.od - 2 * inputs.rr) / (2 * inputs.rr),
         }, { ...inputs, ...patchOf(p) }));
       }
@@ -647,7 +652,7 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
         push(finish({
           field: 'rr', label: bolt ? 'Outer bolt and bushing' : 'Outer pin size', direction: 'up',
           from: bolt ? `${mm(2 * inputs.rr)} bushing` : mm(2 * inputs.rr), to: name, fromValue: 2 * inputs.rr, toValue: p.od,
-          short: `▲ outer pins → ${bolt ? `${p.bolt} / ${p.od} mm` : `${p.od} mm`}`, patch: patchOf(p),
+          short: `Outer pins ${bolt ? `${p.bolt}, ${p.od} mm` : `${p.od} mm`}`, patch: patchOf(p),
           changeCost: 0.25 + 0.25 * (p.od - 2 * inputs.rr) / (2 * inputs.rr),
         }, { ...inputs, ...patchOf(p) }));
       }
@@ -669,7 +674,7 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
         push(finish({
           field: 'rw', label: so ? 'Inner standoff size' : 'Inner pin size', direction: 'up',
           from: mm(2 * inputs.rw), to: name, fromValue: 2 * inputs.rw, toValue: p.od,
-          short: `▲ inner pins → ${so ? `${p.thread} / ${p.od} mm` : `${p.od} mm`}`, patch: patchOf(p),
+          short: `Inner pins ${so ? `${p.thread}, ${p.od} mm` : `${p.od} mm`}`, patch: patchOf(p),
           changeCost: 0.25 + 0.25 * (p.od - 2 * inputs.rw) / (2 * inputs.rw),
         }, { ...inputs, ...patchOf(p) }));
       }
@@ -686,7 +691,7 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
         const z = zws[r.k];
         push(finish({
           field: 'Zw', label: 'Inner pin count Zw', direction: z > inputs.Zw ? 'up' : 'down', from: String(inputs.Zw), to: String(z),
-          fromValue: inputs.Zw, toValue: z, short: `${z > inputs.Zw ? '▲' : '▼'} Zw → ${z}`, patch: { Zw: z },
+          fromValue: inputs.Zw, toValue: z, short: `${z} inner pins`, patch: { Zw: z },
           changeCost: 0.15 * Math.abs(z - inputs.Zw),
         }, cands[r.k]));
       }
@@ -707,7 +712,7 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
         push(finish({
           field: 'bearing', label: 'Eccentric bearing', direction: dir, from: inputs.bearing.name,
           to: `${b.name} (${b.bore}×${b.OD}×${b.width} mm)`, fromValue: inputs.Db, toValue: b.OD,
-          short: `Bearing → ${b.name}`, patch: patchOf(idx[r.k]),
+          short: `Bearing ${b.name}`, patch: patchOf(idx[r.k]),
           changeCost: 0.25 + 0.5 * Math.abs(b.OD - inputs.Db) / Math.max(1, inputs.Db),
         }, cands[r.k]));
       }
@@ -725,7 +730,7 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
         const x = lib[r.k];
         push(finish({
           field: 'discMaterial', label: 'Disc material', direction: 'change', from: materialName(m), to: x.name,
-          fromValue: null, toValue: null, short: `Disc → ${x.name}`, patch: { discMaterial: materialProps(x.id) },
+          fromValue: null, toValue: null, short: `Disc: ${x.name}`, patch: { discMaterial: materialProps(x.id) },
           changeCost: 0.4,
         }, cands[r.k]));
       }
@@ -742,7 +747,7 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
         const s = better[r.k];
         push(finish({
           field: 'innerPinSupport', label: 'Inner pin support', direction: 'change', from: SUPPORT_NAME[cur], to: SUPPORT_NAME[s],
-          fromValue: null, toValue: null, short: `Support → ${SUPPORT_NAME[s]}`, patch: { innerPinSupport: s }, changeCost: 0.3,
+          fromValue: null, toValue: null, short: `Inner pin ends: ${SUPPORT_NAME[s]}`, patch: { innerPinSupport: s }, changeCost: 0.3,
         }, cands[r.k]));
       }
     }
@@ -765,7 +770,7 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
         const x = lib[r.k];
         push(finish({
           field: 'outerPin.housingMaterial', label: 'Housing material', direction: 'change', from: materialName(cur), to: x.name,
-          fromValue: null, toValue: null, short: `Housing → ${x.name}`, patch: { outerPin: { ...op, housingMaterial: materialProps(x.id) } },
+          fromValue: null, toValue: null, short: `Housing: ${x.name}`, patch: { outerPin: { ...op, housingMaterial: materialProps(x.id) } },
           changeCost: 0.4,
         }, cands[r.k]));
       }
@@ -784,7 +789,7 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
         const std = END_MILL_RADII.some((s) => Math.abs(s - x) < 1e-9);
         push(finish({
           field: 'outerPin.toolRadius', label: 'Tool radius', direction: 'down', from: mm(rt, 3), to: `${mm(x, 3)}${std ? ` (${trim(2 * x, 2)} mm end mill)` : ''}`,
-          fromValue: rt, toValue: x, short: `▼ tool → ${mm(x, 2)}`, patch: { outerPin: { ...op, toolRadius: x } },
+          fromValue: rt, toValue: x, short: `Tool radius ${mm(x, 2)}`, patch: { outerPin: { ...op, toolRadius: x } },
           changeCost: 0.1,
         }, cands[r.k]));
       }
@@ -804,7 +809,7 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
         push(finish({
           field: 'outerPin.standoffMaterial', label: 'Standoff material', direction: 'change',
           from: STANDOFF_MATERIAL_LABEL[curId], to: STANDOFF_MATERIAL_LABEL[id], fromValue: null, toValue: null,
-          short: `Standoffs → ${STANDOFF_MATERIAL_LABEL[id]}`, patch: { outerPin: { ...op, standoffMaterial: id } },
+          short: `Standoffs: ${STANDOFF_MATERIAL_LABEL[id]}`, patch: { outerPin: { ...op, standoffMaterial: id } },
           changeCost: 0.2,
         }, cands[r.k]));
       }
@@ -821,7 +826,7 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
           push(finish({
             field: 'outerPin.boltYield', label: 'Bolt grade', direction: 'up',
             from: curG ? `class ${curG.grade}` : `${trim(op.boltYield, 0)} MPa yield`, to: `class ${g.grade} (${g.yield} MPa yield)`,
-            fromValue: op.boltYield, toValue: g.yield, short: `Bolts → class ${g.grade}`, patch: { outerPin: { ...op, boltYield: g.yield } },
+            fromValue: op.boltYield, toValue: g.yield, short: `Bolts: class ${g.grade}`, patch: { outerPin: { ...op, boltYield: g.yield } },
             changeCost: 0.2,
           }, cands[r.k]));
         }
@@ -838,7 +843,7 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
         push(finish({
           field: 'outerPin.material', label: op.construction === 'solid' ? 'Outer pin material' : 'Bushing material', direction: 'change',
           from: materialName(op.material), to: materialName(x), fromValue: null, toValue: null,
-          short: `${op.construction === 'solid' ? 'Outer pins' : 'Bushings'} → ${materialName(x)}`, patch: { outerPin: { ...op, material: x } },
+          short: `${op.construction === 'solid' ? 'Outer pins' : 'Bushings'}: ${materialName(x)}`, patch: { outerPin: { ...op, material: x } },
           changeCost: 0.25,
         }, cands[r.k]));
       }
@@ -867,7 +872,7 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
           field: 'innerPin.material', label: so ? 'Standoff material' : 'Inner pin material', direction: 'change',
           from: so ? `${trim(ip.standoffYield, 0)} MPa yield` : materialName(ip.material),
           to: so ? `${materialName(x.props)} (${trim(x.props.Sy, 0)} MPa yield)` : materialName(x.props),
-          fromValue: null, toValue: null, short: `${so ? 'Standoffs' : 'Inner pins'} → ${materialName(x.props)}`, patch: patchOf(r.k),
+          fromValue: null, toValue: null, short: `${so ? 'Standoffs' : 'Inner pins'}: ${materialName(x.props)}`, patch: patchOf(r.k),
           changeCost: 0.25,
         }, cands[r.k]));
       }
@@ -898,7 +903,7 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
         const f = finish({
           field: 'tolerance', label: 'Machining process', direction: 'change',
           from: curId ? processPreset(curId).label : 'custom tolerances', to: pp.label, fromValue: null, toValue: null,
-          short: `Process → ${pp.label}`, patch: { tolerance: specs[keep[r.k]] }, changeCost: 0.5,
+          short: `Process: ${pp.label}`, patch: { tolerance: specs[keep[r.k]] }, changeCost: 0.5,
         }, cands[r.k]);
         if (f) {
           f.sideEffects.unshift(`tolerance Kc ${inputs.Kc.toFixed(2)} → ${cands[r.k].Kc.toFixed(2)} (p95)`);
@@ -951,9 +956,11 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
   }
 
   // ---------------------------------------------------------------- ratio: only to fix the motor check
-  // The recommended ratio (smallest Zp whose capacity covers the torques, e rescaled to keep K1). It usually leaves the
-  // motor between 0.85 and 1.0, so when a slightly higher Zp (inside the motor's speed limit) gets the motor under the
-  // target, that one is offered instead, saying how it relates to the recommendation.
+  // Too little torque: the recommended ratio (smallest Zp whose capacity covers the torques, e rescaled to keep K1). It
+  // usually leaves the motor between 0.85 and 1.0, so when a slightly higher Zp (inside the motor's speed limit) gets the
+  // motor under the target, that one is offered instead, saying how it relates to the recommendation.
+  // Too slow: a lower ratio is faster but harder on the gearbox, so the recommended one, or the lowest above it that this
+  // gearbox carries (under the target if there is one).
   if (motor && motorUtil != null && motorUtil > target + EPS) {
     const rec = recommendRatio({ Treq: inputs.Treq, Tdes: inputs.Tdes }, motor);
     if (rec.Zp != null) {
@@ -961,27 +968,41 @@ function* fixGen(inputsIn: GearboxInputs, o: Resolved): Generator<FixProgress, F
       // the extra margin stays inside the Zp range the recommendation and the advisor's "ratio from motor" use (12..26)
       const zMin = Math.max(rec.Zp, ADVISOR_ZP_RANGE.min);
       const zMax = Math.min(ADVISOR_ZP_RANGE.max, rec.ratioMax != null ? Math.floor(rec.ratioMax + 1e-9) + 1 : ADVISOR_ZP_RANGE.max);
-      for (let z = zMin; z <= zMax; z++) {
-        const mu = motorAt(z);
-        if (mu != null && mu <= target + EPS) { Zp = z; break; }
+      const patchFor = (z: number): Partial<GearboxInputs> => {
+        const r = rescaleEForZp(inputs, z);
+        return { Zp: z, ...(r && !r.unchanged ? { e: r.e } : {}) };
+      };
+      const tooHigh = rec.ratioMax != null && inputs.Zp - 1 > rec.ratioMax + 1e-9;
+      if (tooHigh) {
+        const tried: { z: number; u: number }[] = [];
+        for (let z = zMin; z <= zMax; z++) tried.push({ z, u: coarse({ ...inputs, ...patchFor(z) }).all });
+        Zp = (tried.find((t) => t.u <= target + EPS) ?? tried.find((t) => t.u <= 1 + EPS))?.z ?? rec.Zp;
+      } else {
+        for (let z = zMin; z <= zMax; z++) {
+          const mu = motorAt(z);
+          if (mu != null && mu <= target + EPS) { Zp = z; break; }
+        }
       }
       if (Zp !== inputs.Zp) {
         const isRec = Zp === rec.Zp;
         const resc = rescaleEForZp(inputs, Zp);
-        const patch: Partial<GearboxInputs> = { Zp, ...(resc && !resc.unchanged ? { e: resc.e } : {}) };
+        const patch = patchFor(Zp);
         const at = { ...inputs, ...patch };
         note('Zp', coarse(at));
         const f = finish({
           field: 'Zp', label: 'Gear ratio', direction: Zp > inputs.Zp ? 'up' : 'down',
           from: `${inputs.Zp - 1}:1 (Zp ${inputs.Zp})`, to: `${Zp - 1}:1 (Zp ${Zp})`, fromValue: inputs.Zp, toValue: Zp,
-          short: isRec ? `Use the recommended ratio ${Zp - 1}:1` : `Ratio ${Zp - 1}:1 (recommended ${rec.Zp - 1}:1 + margin)`,
+          short: isRec ? `Use the recommended ratio ${Zp - 1}:1`
+            : `Ratio ${Zp - 1}:1 (${tooHigh ? `easier on the gearbox than the recommended ${rec.Zp - 1}:1` : `recommended ${rec.Zp - 1}:1 + margin`})`,
           patch, changeCost: 0.3,
         }, at);
-        if (f) {
+        // a ratio that overloads the gearbox to get the joint moving faster is no fix
+        if (f && !(f.gearboxUtil > 1 && f.gearboxUtil > base.gb)) {
+          const speed = Zp > inputs.Zp ? 'slower' : 'faster'; // a motor that is too slow gets a lower ratio
           f.sideEffects.unshift(
-            isRec
-              ? 'the motor’s recommended ratio; the joint gets slower'
-              : `past the motor's recommended ${rec.Zp - 1}:1 so the motor keeps ${Math.round((1 - (motorAt(Zp) ?? 1)) * 100)}% torque margin; the joint gets slower`,
+            isRec ? `the motor’s recommended ratio; the joint gets ${speed}`
+              : tooHigh ? `the motor’s recommended ${rec.Zp - 1}:1 is harder on this gearbox; the joint gets ${speed}`
+                : `past the motor’s recommended ${rec.Zp - 1}:1 so the motor keeps ${Math.round((1 - (motorAt(Zp) ?? 1)) * 100)}% torque margin; the joint gets ${speed}`,
             ...(resc && !resc.unchanged ? [`e ${trim(inputs.e, 3)} → ${trim(resc.e, 3)} mm to keep K1`] : []),
           );
           fixes.push(f);

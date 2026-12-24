@@ -5,24 +5,31 @@
 A static web app for sizing and checking pin-type cycloidal gearboxes for a robot arm of 1 to 8
 joints (the default is a 5-DOF arm: J1–J4 cycloidal, J5 direct-drive servo). Everything runs in the browser.
 
-The app is a one-screen workbench:
+New here? The **Start here** bar leads through four steps: describe your arm, see which joints hold,
+fix the weak ones, export the parts. **Help** explains the screen, the words and how the gearbox turns.
+Try anything: every change can be undone with the arrows at the top or Ctrl+Z.
 
-- **Joints rail (left):** build the arm joint by joint. Add, remove, reorder or rename joints.
+The app is one screen:
+
+- **Your arm (left):** build the arm joint by joint. Add, remove, reorder or rename joints.
   Each joint is a base yaw, a pitch or a roll, driven by a cycloidal gearbox or a servo. Every
-  row shows a pass/marginal/fail status.
-- **Stage (centre):**
-  - **3D arm:** drag joints to pose the arm. Joints are coloured by torque against design
-    torque, links by bending moment.
+  row says how the joint does: OK, Near limit or Over limit, with the percentage of the limit in use.
+- **Big view (centre):**
+  - **3D arm:** drag a joint to turn it, drag the background to look around. Joints are coloured by
+    their load in this pose against the design torque, links by bending moment.
   - **Schematic:** ready pose and worst-case pose.
   - **Disc:** the disc animation and charts.
-  - **Summary:** every joint's verdict.
-- **Inspector (right):** for the selected joint.
-  - Joint & link, motor and recommended gear ratio, loads.
-  - Gearbox design: contact stresses, pin forces and bending, ligaments, cusp, and eccentric-bearing
-    static and life checks. Discs and pins can be steel, aluminum, PETG or PLA.
-  - Disc & charts, the minimum-size solver, and the Design Advisor. In the Advisor you can lock
-    any dimension and let it optimize the rest.
-  - DXF export of the disc, plates, cam and pins.
+  - **Summary:** every joint side by side.
+- **The selected joint (right):** starts with the answer: is it strong enough, what is its weakest
+  point, and which single change would fix it. Below it:
+  - Joint & link, and the loads the joint must carry.
+  - Gearbox design. Discs and pins can be steel, aluminum, PETG, PLA and more.
+  - Checks: contact stresses, pin bending, the walls between the holes, the lobe shape, and the
+    load and life of the eccentric bearing.
+  - The Design Advisor, which finds the smallest gearbox that passes. You can lock any dimension
+    and let it optimize the rest.
+  - More tools: motor and recommended gear ratio, tolerances and backlash, disc and charts, the
+    minimum-size solver, and DXF export of the disc, plates, cam and pins.
 
 The calculation engine in `src/calc/` reproduces `reference/cycloidal_disc_check.py`. The test
 suite checks it against the validation cases in `docs/SPEC.md`.

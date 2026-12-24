@@ -17,13 +17,14 @@ const ALL: UnitPrefs = { length: 'in', mass: 'lb', force: 'lbf', torque: 'lbf·f
 const g = globalThis as unknown as { window?: unknown };
 afterEach(() => { delete g.window; });
 
-/** The SPEC.md J2 validation case: Gearbox tab, J2 preset, arm loads OFF, T 5.85 / 8.8, D 85, e 1.3, 1 disc. */
+/** The SPEC.md J2 validation case: Gearbox tab, J2 preset, arm loads OFF, T 5.85 / 8.8, D 85, e 1.3, 1 disc, formulas shown. */
 export function specCaseSession(units: UnitPrefs): Session {
   const s = defaultSession();
   s.selected = 'J2';
   s.units = { ...units };
   s.useArmLoads.J2 = false;
   s.gearboxes.J2 = { ...presetInputs('J2'), D: 85, e: 1.3, discs: 1, Treq: 5.85, Tdes: 8.8 };
+  s.wb = { ...s.wb, formulas: true };
   return s;
 }
 
@@ -50,6 +51,9 @@ const after = (t: string, label: string, len = 60) => {
   return t.slice(i + label.length, i + label.length + len);
 };
 
+/** The key-data list under the checks (a check's formula can name the same quantity above it). */
+const keyData = (t: string) => t.slice(t.indexOf('Key data'));
+
 describe('audit: SPEC J2 case as displayed (metric)', () => {
   const html = render(specCaseSession(METRIC), GearboxScreen);
   const t = text(html);
@@ -61,29 +65,29 @@ describe('audit: SPEC J2 case as displayed (metric)', () => {
     expect(r.loads.p0RingStrength).toBeCloseTo(497, -1);
     // checks table rows: value then limit
     const row = (label: string, value: RegExp) => expect(t, label).toMatch(new RegExp(`${label}.{0,200}?${value.source}`));
-    row('Ring contact, strength', /497 MPa ≤ 461 MPa/);
-    row('Ring contact, life', /327 MPa ≤ 240 MPa/);
-    row('Inner hole contact, strength', /374 MPa ≤ 461 MPa/);
-    row('Inner hole contact, life', /246 MPa ≤ 240 MPa/);
-    row('Outer bolt bending', /122 MPa ≤ 256 MPa/);
+    row('Ring contact strength', /497 MPa ≤ 461 MPa/);
+    row('Ring contact fatigue', /327 MPa ≤ 240 MPa/);
+    row('Inner pin contact strength', /374 MPa ≤ 461 MPa/);
+    row('Inner pin contact fatigue', /246 MPa ≤ 240 MPa/);
+    row('Outer pin bending', /122 MPa ≤ 256 MPa/);
     // the check uses the inner pin support model (default: recessed + bolted tie ring); the SPEC tie / cantilever
     // numbers (57 / 113) stay in the engine result and the cantilever value is shown on the row
-    row('Inner standoff bending', /61 MPa ≤ 150 MPa/);
+    row('Inner pin bending', /61 MPa ≤ 150 MPa/);
     expect(Math.abs(r.loads.standoffBendingTie / 57 - 1)).toBeLessThan(0.02);
     expect(Math.abs(r.loads.standoffBendingCantilever / 113 - 1)).toBeLessThan(0.02);
-    row('Bearing static', /475 N ≤ 585 N/);
+    row('Eccentric bearing load', /475 N ≤ 585 N/);
   });
 
   it('shows pin forces, bolt/standoff ranges, bearing, life and Rw', () => {
-    expect(after(t, 'Peak ring pin force')).toMatch(/^\s*177 N/);
+    expect(after(t, 'Peak outer pin force')).toMatch(/^\s*177 N/);
     expect(after(t, 'Peak inner pin force')).toMatch(/^\s*357 N/);
-    expect(after(t, 'Peak eccentric bearing load')).toMatch(/^\s*475 N/);
+    expect(after(keyData(t), 'Peak eccentric bearing load')).toMatch(/^\s*475 N/);
     expect(after(t, 'Bearing life, L10h')).toMatch(/^\s*4,6[0-9]{2} h/); // ~4,632 h (SPEC, +-2%)
     const life = Number(after(t, 'Bearing life, L10h').match(/^\s*([\d,]+) h/)![1].replace(/,/g, ''));
     expect(Math.abs(life - 4632) / 4632).toBeLessThan(0.02);
     expect(after(t, 'Inner pin circle radius, Rw')).toMatch(/^\s*32\.9 mm/);
     expect(after(t, 'Housing outside diameter')).toMatch(/^\s*98\.0 mm/);
-    expect(t).toMatch(/fixed-fixed 61 MPa, simply supported 122 MPa/); // 61-122
+    expect(t).toMatch(/Outer bolt bending\. Fixed-fixed 61 MPa, simply supported 122 MPa \(used\)/); // 61-122
     expect(t).toMatch(/Ring \(bolted\) 61 MPa \(used\) · ring \(pinned\) 84 MPa · cantilever 113 MPa/);
     expect(after(t, 'K1 (eccentricity ratio)')).toMatch(/^\s*0\.551/);
   });
@@ -95,13 +99,33 @@ describe('audit: SPEC J2 case as displayed (metric)', () => {
     expect(html).toMatch(/<option value="cantilever" title="[^"]+">/);
   });
 
-  it('shows the SPEC unit case torque inputs (arm loads OFF) and the FAIL verdict', () => {
+  it('shows the SPEC unit case torque inputs (arm loads OFF) and that it fails, in the same words everywhere', () => {
     expect(t).toMatch(/Working torque/);
-    expect(t).toMatch(/FAIL/);
+    expect(t).toMatch(/J2 i? ?Over limit 136%/); // the header
+    expect(t).toMatch(/Not strong enough The weakest point is ring contact fatigue, at 136% of its limit\./); // the answer
+    expect(t).toMatch(/Checks i Fails The weakest point is ring contact fatigue, at 136% of its limit: the contact stress/); // the verdict
+    expect(t).toMatch(/Ring contact fatigue Weakest point Fails 327 MPa/); // the check that governs
     expect(html).toMatch(/value="5\.85"/);
     expect(html).toMatch(/value="8\.8"/);
     expect(html).toMatch(/value="85"/);
     expect(html).toMatch(/value="1\.3"/);
+  });
+});
+
+describe('audit: the formulas behind the limits', () => {
+  it('are one button away, and the values, limits and utilizations show without them', () => {
+    const s = specCaseSession(METRIC);
+    s.wb = { ...s.wb, formulas: false };
+    const t = text(render(s, GearboxScreen));
+    expect(t).toContain('Show the formulas');
+    expect(t).not.toContain('1.67 x Sy');
+    expect(t).not.toMatch(/fixed-fixed 61 MPa/i);
+    expect(t).not.toContain('Outer bolt bending'); // the SPEC's own name comes with the formula
+    expect(t).toMatch(/Ring contact strength Fails 497 MPa ≤ 461 MPa 108%/);
+    expect(t).toMatch(/Outer pin bending OK 122 MPa ≤ 256 MPa 48%/);
+    const open = text(render(specCaseSession(METRIC), GearboxScreen));
+    expect(open).toContain('Hide the formulas');
+    expect(open).toContain('1.67 x Sy');
   });
 });
 
@@ -114,15 +138,15 @@ describe('audit: SPEC J2 case as displayed (imperial, exact conversions)', () =>
     const r = checkGearbox(sess.gearboxes.J2);
     const lbf = (n: number) => (n / 4.4482216152605).toFixed(1);
     const ksi = (m: number) => (m / 6.894757293168361).toFixed(1);
-    expect(t).toMatch(/Ring contact, strength.{0,200}?72\.1 ksi ≤ 66\.[89] ksi/); // 497 MPa, limit 460.9 MPa
-    expect(after(t, 'Peak ring pin force').trim().startsWith(`${lbf(r.loads.FRingPeak)} lbf`)).toBe(true);
+    expect(t).toMatch(/Ring contact strength.{0,200}?72\.1 ksi ≤ 66\.[89] ksi/); // 497 MPa, limit 460.9 MPa
+    expect(after(t, 'Peak outer pin force').trim().startsWith(`${lbf(r.loads.FRingPeak)} lbf`)).toBe(true);
     expect(lbf(r.loads.FRingPeak)).toBe('39.7'); // 176.6 N (SPEC 177)
     expect(after(t, 'Peak inner pin force').trim().startsWith(`${lbf(r.loads.FInnerPeak)} lbf`)).toBe(true);
     expect(lbf(r.loads.FInnerPeak)).toBe('80.2'); // 356.7 N (SPEC 357 -> 80.3 when rounded first)
-    expect(after(t, 'Peak eccentric bearing load').trim().startsWith(`${lbf(r.loads.bearingPeak)} lbf`)).toBe(true);
+    expect(after(keyData(t), 'Peak eccentric bearing load').trim().startsWith(`${lbf(r.loads.bearingPeak)} lbf`)).toBe(true);
     expect(after(t, 'Inner pin circle radius, Rw')).toMatch(/^\s*1\.295 in/); // 32.9 mm
     expect(after(t, 'Housing outside diameter')).toMatch(/^\s*3\.858 in/); // 98 mm
-    expect(t).toContain(`fixed-fixed ${ksi(r.loads.boltBendingFixed)} ksi, simply supported ${ksi(r.loads.boltBendingSimple)} ksi`);
+    expect(t).toContain(`Fixed-fixed ${ksi(r.loads.boltBendingFixed)} ksi, simply supported ${ksi(r.loads.boltBendingSimple)} ksi`);
     expect(t).toContain(`Ring (bolted) ${ksi(r.loads.standoffBendingRingClamped)} ksi (used) · ring (pinned) ${ksi(r.loads.standoffBendingRingPinned)} ksi · cantilever ${ksi(r.loads.standoffBendingCantilever)} ksi`);
     // typed inputs: exactly 5.85 N*m = 51.78 lbf*in, stored SI value unchanged by the display
     expect(html).toMatch(/value="51\.78"/);
@@ -176,14 +200,15 @@ describe('audit: other screens render with numbers (metric and imperial)', () =>
     const html = render(s, ArmScreen);
     const t = text(html);
     expect(t).toMatch(/lbf·in/);
-    expect(t).toMatch(/Total arm mass 94\.08 oz, reach 24\.409 in from J2/); // 2667 g, 620 mm
+    expect(t).toMatch(/Total arm mass 94\.08 oz/); // 2667 g
+    expect(t).toMatch(/Reach 24\.409 in straight out from J2/); // 620 mm
   });
 
   it('assumptions panel converts its torque numbers', () => {
     const s = defaultSession();
     s.units = { ...IMPERIAL };
     const t = text(render(s, AssumptionsPanel));
-    expect(t).toMatch(/J2 \(51\.78 lbf·in\) and J3 \(19\.91 lbf·in\)/);
+    expect(t).toMatch(/close to 51\.78 lbf·in at J2 and 19\.91 lbf·in at J3/);
     expect(t).not.toMatch(/5\.85 N·m/);
   });
 });
@@ -276,7 +301,9 @@ describe('audit: hostile inputs never show NaN / Infinity / undefined and never 
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const html = render(s, Screen);
           const t = text(html);
-          expect(t.length).toBeGreaterThan(100);
+          // with an impossible arm the advisor is one line that leads to the value to fix; every other screen stays a full page
+          if (sn === 'advisor' && /^arm (negatives|1e308)$/.test(name)) expect(t).toMatch(/once the torque on the joint is known\. (Go to|Show me)/);
+          else expect(t.length).toBeGreaterThan(100);
           expect(html, `${name}/${sn}`).not.toMatch(/NaN|Infinity|undefined|\[object/);
         });
       }
@@ -295,45 +322,53 @@ describe('audit: hostile inputs never show NaN / Infinity / undefined and never 
 
 describe('audit: one bad field shows its own inline message, never the "cannot be computed" fallback', () => {
   type Patch = (g: Session['gearboxes']['J2']) => void;
-  const cases: [string, Patch, string][] = [
-    ['Zp 3', (g) => { g.Zp = 3; }, 'Zp must be an integer from 8 to 200'],
-    ['Zp 8.5', (g) => { g.Zp = 8.5; }, 'Zp must be an integer'],
-    ['Zw 2', (g) => { g.Zw = 2; }, 'Zw must be an integer'],
-    ['D -1', (g) => { g.D = -1; }, 'D must be > 0 mm'],
-    ['e 0', (g) => { g.e = 0; }, 'e must be > 0 mm'],
-    ['e huge', (g) => { g.e = 40; }, 'K1 = e*Zp/Rp'],
-    ['L 0', (g) => { g.L = 0; }, 'L must be > 0 mm'],
-    ['rr 0', (g) => { g.rr = 0; }, 'rr must be > 0 mm'],
-    ['rw 0', (g) => { g.rw = 0; }, 'rw must be > 0 mm'],
-    ['Db -1', (g) => { g.Db = -1; }, 'Db must be >= 0 mm'],
-    ['tMin -1', (g) => { g.tMin = -1; }, 't_min must be >= 0 mm'],
-    ['gap -1', (g) => { g.gap = -1; }, 'gap must be >= 0 mm'],
-    ['wall -1', (g) => { g.wall = -1; }, 'wall must be >= 0 mm'],
-    ['Rw override -5', (g) => { g.RwOverride = -5; }, 'Rw override must be > 0 mm'],
-    ['Kc 0', (g) => { g.Kc = 0; }, 'Kc must be > 0'],
-    ['KcLife 0', (g) => { g.KcLife = 0; }, 'Kc_life must be > 0'],
-    ['rpm 0', (g) => { g.rpm = 0; }, 'Input speed must be > 0 rpm'],
-    ['life -1', (g) => { g.reqLifeH = -1; }, 'Required life must be >= 0 h'],
-    ['share 2', (g) => { g.discShare = 2; }, 'Disc share must be in (0, 1]'],
-    ['bearing C 0', (g) => { g.bearing.C = 0; }, 'Bearing C must be > 0 N'],
-    ['bearing C0 0', (g) => { g.bearing.C0 = 0; }, 'Bearing C0 must be > 0 N'],
-    ['E 0', (g) => { g.discMaterial.E = 0; }, 'E must be > 0 MPa'],
-    ['nu 0.6', (g) => { g.discMaterial.nu = 0.6; }, 'Poisson ratio must be in'],
-    ['Sy 0', (g) => { g.discMaterial.Sy = 0; }, 'yield strength must be > 0 MPa'],
-    ['sigmaF 0', (g) => { g.discMaterial.sigmaF = 0; }, 'fatigue strength must be > 0 MPa'],
-    ['density 0', (g) => { g.discMaterial.density = 0; }, 'density must be > 0 g/cm3'],
-    ['shank 0', (g) => { g.outerPin.shankDia = 0; }, 'Bolt shank diameter must be > 0 mm'],
-    ['bolt yield 0', (g) => { g.outerPin.boltYield = 0; }, 'Bolt yield must be > 0 MPa'],
-    ['standoff od 0', (g) => { g.innerPin.od = 0; }, 'Standoff OD must be > 0 mm'],
-    ['standoff bore 9', (g) => { g.innerPin.bore = 9; }, 'Standoff bore must be smaller than its OD'],
-    ['standoff yield 0', (g) => { g.innerPin.standoffYield = 0; }, 'Standoff yield must be > 0 MPa'],
+  // [case, change, the message under the field, the sentence the joint's answer and the Checks show]
+  const cases: [string, Patch, string, string][] = [
+    ['Zp 3', (g) => { g.Zp = 3; }, 'Must be a whole number from 8 to 200', 'The number of outer pins must be a whole number from 8 to 200.'],
+    ['Zp 8.5', (g) => { g.Zp = 8.5; }, 'Must be a whole number from 8 to 200', 'The number of outer pins must be a whole number'],
+    ['Zw 2', (g) => { g.Zw = 2; }, 'Must be a whole number from 3 to 60', 'The number of inner pins must be a whole number from 3 to 60.'],
+    ['D -1', (g) => { g.D = -1; }, 'Must be more than 0', 'The pin circle diameter must be more than 0.'],
+    ['e 0', (g) => { g.e = 0; }, 'Must be more than 0', 'The eccentricity must be more than 0.'],
+    ['e huge', (g) => { g.e = 40; }, 'The eccentricity is too large for this pin circle', 'Keep it below 2.361 mm'],
+    ['L 0', (g) => { g.L = 0; }, 'Must be more than 0', 'The disc thickness must be more than 0.'],
+    ['rr 0', (g) => { g.rr = 0; }, 'Must be more than 0', 'The outer pin radius must be more than 0.'],
+    ['rw 0', (g) => { g.rw = 0; }, 'Must be more than 0', 'The inner pin radius must be more than 0.'],
+    ['Db -1', (g) => { g.Db = -1; }, 'Cannot be negative', 'The centre bore cannot be negative.'],
+    ['tMin -1', (g) => { g.tMin = -1; }, 'Cannot be negative', 'The thinnest disc wall allowed cannot be negative.'],
+    ['gap -1', (g) => { g.gap = -1; }, 'Cannot be negative', 'The axial gap cannot be negative.'],
+    ['wall -1', (g) => { g.wall = -1; }, 'Cannot be negative', 'The housing wall cannot be negative.'],
+    ['Rw override -5', (g) => { g.RwOverride = -5; }, 'Must be more than 0', 'The typed inner pin circle radius must be more than 0.'],
+    ['Kc 0', (g) => { g.Kc = 0; }, 'Must be more than 0', 'The load concentration for strength must be more than 0.'],
+    ['KcLife 0', (g) => { g.KcLife = 0; }, 'Must be more than 0', 'The load concentration for life must be more than 0.'],
+    ['rpm 0', (g) => { g.rpm = 0; }, 'Must be more than 0', 'The input speed must be more than 0.'],
+    ['life -1', (g) => { g.reqLifeH = -1; }, 'Cannot be negative', 'The required bearing life cannot be negative.'],
+    ['share 2', (g) => { g.discShare = 2; }, 'Must be more than 0 and at most 1', 'The disc share of torque must be more than 0 and at most 1.'],
+    ['bearing C 0', (g) => { g.bearing.C = 0; }, 'Must be more than 0', 'The bearing dynamic rating must be more than 0.'],
+    ['bearing C0 0', (g) => { g.bearing.C0 = 0; }, 'Must be more than 0', 'The bearing static rating must be more than 0.'],
+    ['E 0', (g) => { g.discMaterial.E = 0; }, 'Must be more than 0', 'Young’s modulus of the disc material must be more than 0.'],
+    ['nu 0.6', (g) => { g.discMaterial.nu = 0.6; }, 'Must be more than -1 and less than 0.5', 'Poisson’s ratio of the disc material must be more than -1'],
+    ['Sy 0', (g) => { g.discMaterial.Sy = 0; }, 'Must be more than 0', 'The yield strength of the disc material must be more than 0.'],
+    ['sigmaF 0', (g) => { g.discMaterial.sigmaF = 0; }, 'Must be more than 0', 'The fatigue strength of the disc material must be more than 0.'],
+    ['density 0', (g) => { g.discMaterial.density = 0; }, 'Must be more than 0', 'The density of the disc material must be more than 0.'],
+    ['shank 0', (g) => { g.outerPin.shankDia = 0; }, 'Must be more than 0', 'The bolt shank diameter must be more than 0.'],
+    ['bolt yield 0', (g) => { g.outerPin.boltYield = 0; }, 'Must be more than 0', 'The bolt yield strength must be more than 0.'],
+    ['standoff od 0', (g) => { g.innerPin.od = 0; }, 'Must be more than 0', 'The standoff outside diameter must be more than 0.'],
+    ['standoff bore 9', (g) => { g.innerPin.bore = 9; }, 'The standoff bore must be smaller than its outside diameter.', 'The standoff bore must be smaller'],
+    ['standoff yield 0', (g) => { g.innerPin.standoffYield = 0; }, 'Must be more than 0', 'The standoff yield strength must be more than 0.'],
   ];
-  for (const [name, patch, msg] of cases) {
+  /** The messages under the fields that are marked as wrong. */
+  const inline = (html: string) => [...html.matchAll(/class="row-msg is-error"[^>]*>([^<]*)</g)].map((m) => m[1]);
+  /** No signs and no engine names on screen ("must be > 0", "e*Zp/Rp", "T_des floor"). */
+  const NOT_PLAIN = /must be [<>]|is not a number|must be an integer|\*Zp|N\*m|degenerates|infeasible/;
+  for (const [name, patch, field, sentence] of cases) {
     it(name, () => {
       const s = specCaseSession(METRIC);
       patch(s.gearboxes.J2);
-      const t = text(render(s, GearboxScreen));
-      expect(t).toContain(msg);
+      const html = render(s, GearboxScreen);
+      const t = text(html);
+      expect(inline(html).some((m) => m.startsWith(field)), `under the field: ${inline(html).join(' | ')}`).toBe(true);
+      expect(t).toContain(sentence);
+      expect(t).not.toMatch(NOT_PLAIN);
       // pure geometry failures (K1 >= 1, pin circle too small) are shown in the banner as well as on the field
       if (name !== 'e huge') expect(t).not.toContain('This geometry cannot be computed');
       expect(t).not.toMatch(/NaN|Infinity|undefined/);
@@ -342,30 +377,39 @@ describe('audit: one bad field shows its own inline message, never the "cannot b
 
   it('the same messages follow the unit choice in imperial', () => {
     const s = specCaseSession(IMPERIAL);
+    s.gearboxes.J2.e = 40;
+    let t = text(render(s, GearboxScreen));
+    expect(t).toContain('Keep it below 0.0930 in');
+    expect(t).not.toMatch(/below [\d.]+ mm/);
     s.gearboxes.J2.D = -1;
     s.gearboxes.J2.e = 0;
-    const t = text(render(s, GearboxScreen));
-    expect(t).toContain('D must be > 0.000 in');
-    expect(t).not.toMatch(/must be > 0 mm/);
+    t = text(render(s, GearboxScreen));
+    expect(t).toContain('The pin circle diameter must be more than 0.');
+    expect(t).not.toMatch(/more than 0(\.0+)? (mm|in)/);
   });
 
-  const armCases: [string, (a: Session['arm']) => void, string][] = [
-    ['bar length', (a) => { a.joints[1].length_mm = -5; }, 'Bar length 2 must be >= 0'],
-    ['joint mass', (a) => { a.joints[2].mass_g = -5; }, 'Joint mass 3 must be >= 0'],
-    ['bar mass', (a) => { a.joints[0].linkMass_g = -5; }, 'Bar mass 1 must be >= 0'],
-    ['alpha', (a) => { a.joints[4].alpha = -1; }, 'Angular acceleration 5 must be >= 0'],
-    ['payload', (a) => { a.payload_g = -1; }, 'Payload must be >= 0 g'],
-    ['SF', (a) => { a.SF = 0; }, 'Service factor must be > 0'],
-    ['floor', (a) => { a.TdesFloor = -1; }, 'T_des floor must be >= 0 N*m'],
-    ['override', (a) => { a.joints[1].override.Treq = -2; }, 'Manual T_req for J2 must be >= 0'],
+  // [case, change, the message under its field, the sentence with the way to it, the button]
+  const armCases: [string, (a: Session['arm']) => void, string, string, string][] = [
+    ['link length', (a) => { a.joints[1].length_mm = -5; }, 'Cannot be negative', 'The link length of J2 cannot be negative.', 'Go to J2'],
+    ['joint mass', (a) => { a.joints[2].mass_g = -5; }, 'Cannot be negative', 'The mass of J3 cannot be negative.', 'Go to J3'],
+    ['link mass', (a) => { a.joints[0].linkMass_g = -5; }, 'Cannot be negative', 'The link mass of J1 cannot be negative.', 'Go to J1'],
+    ['alpha', (a) => { a.joints[4].alpha = -1; }, 'Cannot be negative', 'The acceleration of J5 cannot be negative.', 'Go to J5'],
+    ['payload', (a) => { a.payload_g = -1; }, 'Cannot be negative', 'The payload cannot be negative.', 'Go to the arm settings'],
+    ['SF', (a) => { a.SF = 0; }, 'Must be more than 0', 'The service factor must be more than 0.', 'Go to the arm settings'],
+    ['floor', (a) => { a.TdesFloor = -1; }, 'Cannot be negative', 'The minimum design torque cannot be negative.', 'Go to the arm settings'],
+    ['override', (a) => { a.joints[1].override.Treq = -2; }, 'Cannot be negative', 'The typed working torque of J2 cannot be negative.', 'Go to J2'],
   ];
-  for (const [name, patch, msg] of armCases) {
+  for (const [name, patch, field, sentence, go] of armCases) {
     it(`arm: ${name}`, () => {
       const s = defaultSession();
       patch(s.arm);
-      const t = text(render(s, ArmScreen));
-      expect(t).toContain(msg);
-      expect(t).toContain('The arm model cannot be computed yet');
+      const html = render(s, ArmScreen);
+      const t = text(html);
+      expect(inline(html)).toContain(field);
+      expect(t).toContain('The torques cannot be computed yet');
+      expect(t).toContain(sentence);
+      expect(t).toContain(go);
+      expect(t).not.toMatch(NOT_PLAIN);
       expect(t).not.toMatch(/NaN|Infinity|undefined/);
     });
   }
@@ -380,27 +424,30 @@ describe('audit: every number is tagged with the right quantity', () => {
       for (const m of pairs) expect(m[2], m[0]).toBe(m[4]);
       // stress rows carry the stress unit, length rows the length unit, force the force unit
       const unitOf = (label: string) => new RegExp(label + String.raw`.{0,200}?[\d.,]+ ([^\s\d]+) [≤≥]`).exec(t)?.[1];
-      expect(unitOf('Ring contact, strength')).toBe(units.stress);
-      expect(unitOf('Inner hole contact, life')).toBe(units.stress);
-      expect(unitOf('Outer bolt bending')).toBe(units.stress);
-      expect(unitOf('Ligament to bore')).toBe(units.length);
-      expect(unitOf('Ligament between holes')).toBe(units.length);
-      expect(unitOf('Cusp / undercut')).toBe(units.length);
-      expect(unitOf('Bearing static')).toBe(units.force);
-      expect(unitOf('Bearing life .L10h.')).toBe('h');
+      expect(unitOf('Ring contact strength')).toBe(units.stress);
+      expect(unitOf('Inner pin contact fatigue')).toBe(units.stress);
+      expect(unitOf('Outer pin bending')).toBe(units.stress);
+      expect(unitOf('Wall between inner holes and centre bore')).toBe(units.length);
+      expect(unitOf('Wall between the inner holes')).toBe(units.length);
+      expect(unitOf('Lobe shape .cusp or undercut.')).toBe(units.length);
+      expect(unitOf('Eccentric bearing load')).toBe(units.force);
+      expect(unitOf('Eccentric bearing life')).toBe('h');
     }
   });
 
   it('ratios, K1, counts, angles, utilization and rpm are never converted', () => {
     const base = text(render(specCaseSession(METRIC), GearboxScreen));
     const imp = text(render(specCaseSession(ALL), GearboxScreen));
-    for (const label of ['Gear ratio', 'K1 (eccentricity ratio)', 'MAX UTILIZATION']) {
+    for (const label of ['Gear ratio', 'K1 (eccentricity ratio)', 'Over limit']) {
       expect(after(imp, label, 24), label).toBe(after(base, label, 24));
     }
     expect(imp).toMatch(/17:1/);
     expect(imp).toMatch(/θ = 0°/);
-    expect(imp).toMatch(/Loaded outer pins \d+ of 18/);
-    for (const m of imp.matchAll(/(?:Utilization|utilization)[^.]{0,40}?(\d\.\d\d)/g)) expect(Number(m[1])).toBeLessThan(100);
+    expect(imp).toMatch(/\d+ of 18 pins carry load/);
+    // every percentage of a limit is the same in both unit systems
+    const shares = (x: string) => [...x.matchAll(/(\d+(?:\.\d)?)% of its limit/g)].map((m) => m[1]);
+    expect(shares(imp).length).toBeGreaterThan(0);
+    expect(shares(imp)).toEqual(shares(base));
     // rpm and required life keep their own fixed units in the input boxes (Advanced is closed but rendered)
     const html = render(specCaseSession(ALL), GearboxScreen);
     expect(html).toMatch(/value="300"/);
@@ -418,7 +465,7 @@ describe('audit: every number is tagged with the right quantity', () => {
     // riser 100 mm / 80 g, bar A 230 mm / 110 g, B 200 / 90, C 80 / 40, D 110 / 70, payload 250 g
     expect(t).toContain('3.937 in 2.82 oz'); // riser
     for (const pair of ['9.055 in 3.88 oz', '7.874 in 3.17 oz', '3.150 in 1.41 oz', '4.331 in 2.47 oz']) expect(t).toContain(pair);
-    expect(t).toContain('REACH 24.409 in');
+    expect(t).toContain('Reach 24.409 in');
     expect(t).toContain('8.82 oz'); // payload
     expect(t).toContain('15.87 oz'); // J1 450 g
     // inputs: lengths are lengths, masses are masses
@@ -442,7 +489,7 @@ describe('audit: every number is tagged with the right quantity', () => {
     expect(fig).toContain('class="dr-roll"'); // roll symbol, not a pitch circle
     expect(fig).toContain('dr-axis'); // vertical J1 axis
     expect(fig.match(/class="dr-joint"/g)?.length).toBe(3); // pitch circles: J2, J3, J5, never J1 (turntable) or J4 (roll collar)
-    expect(t).toContain('DOF 5');
+    expect(t).toContain('5 degrees of freedom');
     expect(t).toContain('Ready pose');
   });
 

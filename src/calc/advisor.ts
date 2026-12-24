@@ -37,6 +37,7 @@ import {
   innerPinSupportOf,
   STANDOFF_FIT_PREFIX,
   UTIL_CAP,
+  utilText,
 } from './gearbox';
 import {
   discStockFor,
@@ -226,7 +227,7 @@ export interface RelaxHint {
   name: string;
   /** The value the passing design uses for it, e.g. "52 mm" */
   value: string;
-  /** Complete sentence in mm, e.g. "Unlock D: a 52 mm pin circle passes (housing 61 mm, max utilization 0.83)." */
+  /** Complete sentence in mm, e.g. "Unlock D: a pin circle of 52 mm passes (housing 61 mm, the highest check at 83%)." */
   text: string;
   /** The passing design found with this lock released */
   design: AdvisorDesign;
@@ -1129,8 +1130,8 @@ function hintFor(key: AdvisorLockKey | 'maxHousingOD', d: AdvisorDesign): { valu
     ? `${trimNum(d.innerPinOD, 2)} mm solid pins`
     : d.innerThread ? `${trimNum(d.innerPinOD, 2)} mm ${d.innerThread} standoffs` : `${trimNum(d.innerPinOD, 2)} mm standoffs`;
   switch (key) {
-    case 'Zp': return { value: `${d.ratio}:1`, sentence: `a ${d.ratio}:1 ratio (Zp ${d.Zp}) passes` };
-    case 'D': return { value: `${trimNum(d.D, 1)} mm`, sentence: `a ${trimNum(d.D, 1)} mm pin circle passes` };
+    case 'Zp': return { value: `${d.ratio}:1`, sentence: `a ratio of ${d.ratio}:1 (Zp ${d.Zp}) passes` };
+    case 'D': return { value: `${trimNum(d.D, 1)} mm`, sentence: `a pin circle of ${trimNum(d.D, 1)} mm passes` };
     case 'e': return { value: `${trimNum(d.e, 3)} mm`, sentence: `e = ${trimNum(d.e, 3)} mm (K1 ${trimNum(d.K1, 3)}) passes` };
     case 'outerPin': return { value: outer, sentence: `${outer} pass` };
     case 'innerPin': return { value: inner, sentence: `${inner} pass` };
@@ -1138,7 +1139,7 @@ function hintFor(key: AdvisorLockKey | 'maxHousingOD', d: AdvisorDesign): { valu
     case 'L': return { value: `${trimNum(d.L, 3)} mm`, sentence: `${trimNum(d.L, 3)} mm passes` };
     case 'discs': return { value: String(d.discs), sentence: `${d.discs} disc${d.discs > 1 ? 's' : ''} pass${d.discs > 1 ? '' : 'es'}` };
     case 'bearing': return { value: d.bearingName, sentence: `the ${d.bearingName} bearing passes` };
-    case 'maxHousingOD': return { value: `${trimNum(d.housingOD, 1)} mm`, sentence: `a ${trimNum(d.housingOD, 1)} mm housing passes` };
+    case 'maxHousingOD': return { value: `${trimNum(d.housingOD, 1)} mm`, sentence: `a housing of ${trimNum(d.housingOD, 1)} mm passes` };
   }
 }
 
@@ -1201,7 +1202,7 @@ function* hintsPhase(
         key,
         name: LOCK_NAMES[key],
         value: h.value,
-        text: `${verb}: ${h.sentence} (housing ${trimNum(d.housingOD, 1)} mm, max utilization ${d.maxUtilization.toFixed(2)}).`,
+        text: `${verb}: ${h.sentence} (housing ${trimNum(d.housingOD, 1)} mm, the highest check at ${utilText(d.maxUtilization)}).`,
         design: d,
       });
     }
@@ -1367,13 +1368,13 @@ function* adviseGen(inputs: GearboxInputs, opts: AdvisorOptions): Generator<Advi
   if (!res.best) {
     warnings.push(
       anyLock
-        ? `No design meets the target utilization ${target.toFixed(2)} with these locks.`
-        : `No design up to D = ${o.Dmax} mm meets the target utilization ${target.toFixed(2)}. ` +
+        ? `No design meets the target utilization ${utilText(target)} with these locks.`
+        : `No design up to D = ${o.Dmax} mm meets the target utilization ${utilText(target)}. ` +
           'Try a higher target, lower loads, a stronger disc material or allow the ratio to vary.',
     );
     if (res.closest) {
       warnings.push(
-        `The closest design reaches a maximum utilization of ${res.closest.maxUtilization.toFixed(2)}, governed by ${res.closest.governingLabel}.`,
+        `The closest design reaches a maximum utilization of ${utilText(res.closest.maxUtilization)}, governed by ${res.closest.governingLabel}.`,
       );
     } else if (!sp.allLocked) {
       warnings.push(pinGapBlocksAll(inputs, sp, o)

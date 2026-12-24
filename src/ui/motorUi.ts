@@ -1,6 +1,7 @@
 // UI-side helpers for the motor and ratio features (CLAUDE.md Addition 8). Pure TypeScript (no React), so they are easy to test.
 
 import {
+  ADVISOR_ZP_RANGE,
   hasMotorTorque,
   motorZpSet,
   recommendRatio,
@@ -8,10 +9,13 @@ import {
   type ArmInputs,
   type ArmJoint,
   type JointMotorInfo,
+  type MotorCheck,
   type MotorRecommendation,
   type MotorSpec,
 } from '../calc';
 import { ratioModeOf, type AdvisorLockState, type RatioMode } from './advisorLocks';
+import { fixed } from './format';
+import { plainError } from './plainError';
 
 // ---------------------------------------------------------------------------
 // Quick-fill presets (typical values only: check the datasheet of the motor you buy)
@@ -155,21 +159,27 @@ export { K1_MIN, K1_MAX, rescaleEForZp, type ZpRescale } from '../calc';
 // Short texts for tables and chips
 // ---------------------------------------------------------------------------
 
+/** What falls short when a motor or servo cannot drive its joint: its torque, or with enough torque only its speed. */
+export function shortWord(c: Pick<MotorCheck, 'peakOk' | 'contOk' | 'speedOk'>): 'too weak' | 'too slow' {
+  return c.speedOk === false && c.peakOk !== false && c.contOk !== false ? 'too slow' : 'too weak';
+}
+
 /** Compact status of a joint's motor for a chip. */
 export function motorChip(info: JointMotorInfo | null): { kind: 'ok' | 'marginal' | 'fail' | 'neutral'; word: string; title: string } {
   if (!info) return { kind: 'neutral', word: 'NO MOTOR', title: 'No motor data entered for this joint (Motor & ratio section).' };
   const c = info.check;
   if (c.status === 'incomplete') return { kind: 'neutral', word: 'INCOMPLETE', title: 'Enter the motor’s peak torque in the Motor & ratio section.' };
-  if (c.status === 'invalid') return { kind: 'fail', word: 'CHECK INPUT', title: c.errors[0] ?? 'The motor values need fixing.' };
-  if (c.status === 'short') return { kind: 'fail', word: 'TOO WEAK', title: c.problems.join(' ') };
+  if (c.status === 'invalid') return { kind: 'fail', word: 'CHECK INPUT', title: plainError(c.errors[0] ?? 'The motor values need fixing.') };
+  if (c.status === 'short') return { kind: 'fail', word: shortWord(c) === 'too slow' ? 'TOO SLOW' : 'TOO WEAK', title: c.problems.join(' ') };
   if (c.overload?.exceeds) return { kind: 'marginal', word: 'LIMIT CURRENT', title: c.overload.message };
   return { kind: 'ok', word: 'MOTOR OK', title: c.info.join(' ') };
 }
 
-/** Table cell text for the recommended ratio: "24:1 (Zp 25)" or "—" plus the reason. */
+/** Table cell text for the recommended ratio: "24:1 (Zp 25)", what it would take when that is too high, or "—" plus the reason. */
 export function recommendedText(rec: MotorRecommendation | null): { text: string; reason: string | null } {
   if (!rec) return { text: '—', reason: null };
   if (rec.Zp != null) return { text: `${rec.Zp - 1}:1 (Zp ${rec.Zp})`, reason: rec.status === 'warning' ? warningShort(rec) : null };
+  if (rec.infeasibleBy === 'range') return { text: `≥ ${fixed(rec.ratioMin, 1)}:1`, reason: `the Design Advisor goes up to ${ADVISOR_ZP_RANGE.max - 1}:1` };
   return { text: '—', reason: rec.headline };
 }
 
