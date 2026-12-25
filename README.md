@@ -15,8 +15,10 @@ The app is one screen:
   Each joint is a base yaw, a pitch or a roll, driven by a cycloidal gearbox or a servo. Every
   row says how the joint does: OK, Near limit or Over limit, with the percentage of the limit in use.
 - **Big view (centre):**
-  - **3D arm:** drag a joint to turn it, drag the background to look around. Joints are coloured by
-    their load in this pose against the design torque, links by bending moment.
+  - **3D arm:** a model of the arm built from your own numbers, with every gearbox, motor, link and the
+    gripper. Drag a joint to turn it, drag the background to look around, and use **Show** to see
+    inside the gearboxes. Joints are coloured by their load in this pose against the design torque,
+    links by bending moment.
   - **Schematic:** ready pose and worst-case pose.
   - **Disc:** the disc animation and charts.
   - **Summary:** every joint side by side.

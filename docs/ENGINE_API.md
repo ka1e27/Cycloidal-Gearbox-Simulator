@@ -737,8 +737,11 @@ interface PoseResult {
   `zeroPoseFrames`, `posePreset` and `randomPose` never throw).
 
 UI: `src/ui/viz/view3d.ts` (orthographic camera, az = el = 0 is the side view from -y; projection, cylinder and arc helpers, drag math) and `src/ui/viz/PoseExplorer.tsx`.
-Session: `Session.poseView: { angles (deg, keyed by joint id; missing = ready pose), az, el, weights }`, normalized by `normalizePoseView`. It is display-only and not exported,
-and import and reset keep the current one.
+The arm itself is a 3D model (WebGL through three.js, loaded on demand) under an SVG with the labels, marks and drag areas, both in the same camera: `src/ui/arm3d/plan.ts` works out
+the parts and their sizes from the arm and the gearbox models (pure, no three.js), `build.ts` makes the triangles, `scene.ts` draws them and `src/ui/viz/ArmModel.tsx` ties it to React.
+Without WebGL, or when the user prefers it, the SVG draws a simple arm instead.
+Session: `Session.poseView: { angles (deg, keyed by joint id; missing = ready pose), az, el, weights, plain? (simple drawing), inside? (see-through covers) }`, normalized by
+`normalizePoseView`. It is display-only and not exported, and import and reset keep the current one.
 
 **Joint limits** (display only). `ArmJoint.limits?: { min, max }` is in degrees, with -180 <= min < max <= 180, and absent means ±180. It is stored with the arm, so it persists
 and is exported, but `computeArm` ignores it: the checks keep the worst case. The helpers are

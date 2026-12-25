@@ -19,6 +19,7 @@ const JointsSummary = lazy(() => import('../screens/JointsScreen').then((m) => (
 /** Preload the stage views and heavy sections when the browser is idle, so switching feels instant. */
 export function prefetchWorkbench(): void {
   void import('../viz/PoseExplorer').catch(() => {});
+  void import('../arm3d/scene').catch(() => {});
   void import('../viz/ArmDiagram').catch(() => {});
   void import('./DiscViews').catch(() => {});
   void import('../screens/JointsScreen').catch(() => {});

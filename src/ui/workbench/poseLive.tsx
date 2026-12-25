@@ -94,6 +94,12 @@ export interface PoseLive {
   setZp: (z: ZoomPan | ((z: ZoomPan) => ZoomPan)) => void;
   weights: boolean;
   setWeights: (v: boolean) => void;
+  /** The simple drawing instead of the detailed 3D model */
+  plain: boolean;
+  setPlain: (v: boolean) => void;
+  /** See into the gearboxes */
+  inside: boolean;
+  setInside: (v: boolean) => void;
   playing: boolean;
   setPlaying: (v: boolean | ((p: boolean) => boolean)) => void;
   /** A joint dragged against one of its limits */
@@ -131,6 +137,8 @@ export function PoseLiveProvider({ children }: { children: ReactNode }) {
   const [cam, setCamRaw] = useState<Camera>(clampCamera({ az: init.az, el: init.el }));
   const [zp, setZpRaw] = useState<ZoomPan>({ zoom: init.zoom, px: init.px, py: init.py });
   const [weights, setWeights] = useState(init.weights);
+  const [plain, setPlain] = useState(!!init.plain);
+  const [inside, setInside] = useState(!!init.inside);
   const [playing, setPlaying] = useState(false);
   const [stop, setStop] = useState<{ i: number; side: 'min' | 'max' } | null>(null);
   const [note, setNote] = useState<string | null>(null);
@@ -169,17 +177,21 @@ export function PoseLiveProvider({ children }: { children: ReactNode }) {
     setAngleMap(v.angles);
     setCamRaw(clampCamera({ az: v.az, el: v.el }));
     setWeights(v.weights);
+    setPlain(!!v.plain);
+    setInside(!!v.inside);
     setZpRaw({ zoom: v.zoom, px: v.px, py: v.py });
   }, [stored, holdStill]);
   useEffect(() => {
     if (playing || hold) return;
     const t = window.setTimeout(() => {
-      const v: PoseViewState = { angles: angleMap, az: cam.az, el: cam.el, weights, zoom: zp.zoom, px: zp.px, py: zp.py };
+      const v: PoseViewState = {
+        angles: angleMap, az: cam.az, el: cam.el, weights, ...(plain ? { plain } : {}), ...(inside ? { inside } : {}), zoom: zp.zoom, px: zp.px, py: zp.py,
+      };
       lastSaved.current = v;
       dispatch({ type: 'poseView', value: v });
     }, 400);
     return () => window.clearTimeout(t);
-  }, [angleMap, cam, weights, zp, playing, hold, dispatch]);
+  }, [angleMap, cam, weights, plain, inside, zp, playing, hold, dispatch]);
 
   const ready = useMemo(() => posePreset(joints, 'ready'), [joints]);
   // what is shown is always inside the joint limits (a limit tightened after the angle was set clamps it)
@@ -251,9 +263,9 @@ export function PoseLiveProvider({ children }: { children: ReactNode }) {
   }, [playing, reduced]);
 
   const value = useMemo<PoseLive>(() => ({
-    joints, angles, setOne, applyPreset, poseTarget, cam, setCam, showView, viewTarget, holdStill, zp, setZp, weights, setWeights,
-    playing, setPlaying, stop, setStop, note, setNote, reduced, setHold,
-  }), [joints, angles, setOne, applyPreset, poseTarget, cam, setCam, showView, viewTarget, holdStill, zp, setZp, weights, playing, stop, note, reduced]);
+    joints, angles, setOne, applyPreset, poseTarget, cam, setCam, showView, viewTarget, holdStill, zp, setZp, weights, setWeights, plain, setPlain,
+    inside, setInside, playing, setPlaying, stop, setStop, note, setNote, reduced, setHold,
+  }), [joints, angles, setOne, applyPreset, poseTarget, cam, setCam, showView, viewTarget, holdStill, zp, setZp, weights, plain, inside, playing, stop, note, reduced]);
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

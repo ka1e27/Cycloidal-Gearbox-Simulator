@@ -7,10 +7,17 @@ export default defineConfig({
   plugins: [react()],
   worker: { format: 'es' },
   build: {
+    // three.js (the 3D arm) is one library of about 560 kB, loaded on its own after the page is up
+    chunkSizeWarningLimit: 600,
     rolldownOptions: {
       output: {
-        // React in a file of its own: it only changes with an upgrade, so browsers keep it from one release to the next
-        codeSplitting: { groups: [{ name: 'react', test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ }] },
+        // React and three.js in files of their own: they only change with an upgrade, so browsers keep them from one release to the next
+        codeSplitting: {
+          groups: [
+            { name: 'react', test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ },
+            { name: 'three', test: /node_modules[\\/]three[\\/]/ },
+          ],
+        },
       },
     },
   },

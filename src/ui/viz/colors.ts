@@ -33,3 +33,9 @@ export function niceScale(max: number, count = 4): { top: number; ticks: number[
   for (let v = 0; v <= top + step * 1e-6; v += step) ticks.push(Number(v.toPrecision(10)));
   return { top, ticks };
 }
+
+/** The tokens the 3D model is painted with, as plain colours: WebGL cannot read CSS variables. tokens.css is their source (a test compares them). */
+export const MODEL_TOKENS = {
+  light: { ok: '#2d9641', warn: '#b37400', bad: '#e03131', 'ink-2': '#545a64', rule: '#d8d5cc', accent: '#e8590c' },
+  dark: { ok: '#69db7c', warn: '#ffd43b', bad: '#ff6b6b', 'ink-2': '#a3a8b0', rule: '#2d3137', accent: '#ff8c42' },
+} as const;

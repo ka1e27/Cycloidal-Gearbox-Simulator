@@ -86,6 +86,10 @@ export function boxOf(b: Basis, pts: V3[]): Box2 {
   return { x1, x2, y1, y2 };
 }
 
+/** The outermost points of a ball on screen (the ball itself when it is only a point), for framing. */
+export const rimOf = (b: Basis, c: V3, r: number): V3[] =>
+  (r > 0 ? [add(c, scl(b.right, r)), add(c, scl(b.right, -r)), add(c, scl(b.up, r)), add(c, scl(b.up, -r))] : [c]);
+
 /** Frame that fits a camera-space box into a W x H canvas with padding. */
 export function frameFromBox(b: Basis, bx: Box2, W: number, H: number, pad: number): Frame {
   const w = Math.max(bx.x2 - bx.x1, 1e-6);
@@ -167,6 +171,19 @@ export function cylinder(f: Frame, c: V3, a: V3, rPx: number, hPx: number): Cyl 
   return {
     front, back, frontSign: s,
     side: [[front.cx + nx, front.cy + ny], [back.cx + nx, back.cy + ny], [back.cx - nx, back.cy - ny], [front.cx - nx, front.cy - ny]],
+  };
+}
+
+/** Screen box around a projected cylinder. */
+export function cylinderBox(c: Cyl): Box2 {
+  const of = (e: Ellipse) => {
+    const t = e.rot * RAD;
+    return { w: Math.hypot(e.rx * Math.cos(t), e.ry * Math.sin(t)), h: Math.hypot(e.rx * Math.sin(t), e.ry * Math.cos(t)) };
+  };
+  const [p, q] = [of(c.front), of(c.back)];
+  return {
+    x1: Math.min(c.front.cx - p.w, c.back.cx - q.w), x2: Math.max(c.front.cx + p.w, c.back.cx + q.w),
+    y1: Math.min(c.front.cy - p.h, c.back.cy - q.h), y2: Math.max(c.front.cy + p.h, c.back.cy + q.h),
   };
 }
 
