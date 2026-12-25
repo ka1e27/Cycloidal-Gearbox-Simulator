@@ -128,8 +128,14 @@ html, body { height: 100%; overflow: hidden; }
 /* 3D stage */
 .pz-stage { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--sunken); }
 .pz-stage-empty { padding: 24px; }
-.pz-stage .pz-figwrap { position: relative; flex: 1; min-height: 0; overflow: hidden; display: block; gap: 0; }
-.pz-stage .pz-svg { position: absolute; left: 0; top: 0; border: 0; max-width: none; background: color-mix(in srgb, var(--surface) 55%, var(--sunken)); }
+.pz-stage .pz-figwrap { position: relative; flex: 1; min-height: 0; overflow: hidden; display: block; gap: 0; background: color-mix(in srgb, var(--surface) 55%, var(--sunken)); }
+.pz-stage .pz-svg { position: absolute; left: 0; top: 0; border: 0; max-width: none; background: none; }
+/* the 3D model lies under the SVG that carries the labels and takes the pointer; the simple drawing stands in for it only when loading takes a while */
+.pz-model canvas { position: absolute; left: 0; top: 0; display: block; animation: pz-appear 0.2s; }
+.pz-standin { animation: pz-appear 0.2s 0.4s backwards; }
+.pz-hit { fill: transparent; stroke: none; }
+@keyframes pz-appear { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .pz-model canvas { animation: none; } .pz-standin { animation-duration: 1ms; } }
 /* one toolbar over the arm (pose and Play on the left; view, zoom and Show on the right) */
 .pz-bar {
   position: absolute; z-index: 3; top: 10px; left: 10px; right: 10px; display: flex; flex-wrap: wrap;
@@ -151,7 +157,12 @@ html, body { height: 100%; overflow: hidden; }
 /* bottom strip: how to move it (until the first drag) and what the colours mean */
 .pz-foot { position: absolute; z-index: 3; left: 10px; right: 10px; bottom: 8px; display: grid; gap: 6px; justify-items: start; pointer-events: none; }
 .pz-foot > * { pointer-events: auto; }
-.pz-howto { padding: 0 2px; font-size: 13px; font-weight: 500; line-height: 1.4; pointer-events: none; }
+.pz-howto {
+  padding: 0 2px; font-size: 13px; font-weight: 500; line-height: 1.4; pointer-events: none;
+  /* the outline the labels have too: zoomed in, parts of any colour can be behind it */
+  text-shadow: 1.5px 0 var(--surface), -1.5px 0 var(--surface), 0 1.5px var(--surface), 0 -1.5px var(--surface),
+    1px 1px var(--surface), -1px 1px var(--surface), 1px -1px var(--surface), -1px -1px var(--surface);
+}
 .pz-key-strip {
   display: flex; flex-wrap: wrap; gap: 2px 18px; padding: 4px 9px; font-size: 12px; line-height: 1.5;
   background: color-mix(in srgb, var(--surface) 86%, transparent); border: 1px solid var(--rule);

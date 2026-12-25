@@ -1,5 +1,7 @@
-// Pose explorer (CLAUDE.md Additions 9 and 10): a movable 3D arm in an orthographic SVG with the static gravity load at the
-// chosen pose, filling the workbench stage. Display only: every gearbox check keeps using the worst case (arm straight out).
+// Pose explorer (CLAUDE.md Additions 9 and 10): a movable 3D arm with the static gravity load at the chosen pose, filling the
+// workbench stage. Display only: every gearbox check keeps using the worst case (arm straight out). The arm is a detailed 3D
+// model of the user's own gearboxes and links (ArmModel.tsx); labels, marks and the areas that take the pointer are an SVG on
+// top of it in the same orthographic camera. Without WebGL, or when the user prefers it, the SVG draws a simple arm itself.
 // The live angles, camera and toggles come from the workbench's PoseLiveProvider (shared with the inspector's slider).
 import {
   useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
@@ -21,13 +23,16 @@ import { patchJoint } from '../armEdit';
 import { SEG_S, glide, sweepAngles, sweepPoses, usePoseLive } from '../workbench/poseLive';
 import { plainStatus, type JointStatus } from '../workbench/status';
 import { useJointStatuses } from '../workbench/useStatuses';
-import { forceColor, forceStops } from './colors';
+import { ballsAt, bodyFrames, drumsOf, type ArmPlan, type Ball } from '../arm3d/plan';
+import type { Look, TurnRing } from '../arm3d/scene';
+import { ArmModel, canShowModel, loadArmModel, useArmModel, useArmPlan, type ModelPhase } from './ArmModel';
+import { MODEL_TOKENS, forceColor, forceStops } from './colors';
 import { type Box } from './armLayout';
 import { JointSlider } from './JointSlider';
 import { LABEL_H, placePoseLabels, type PoseLabelReq } from './poseLabels';
 import {
-  ZOOM_MAX, ZOOM_MIN, add, applyZoomPan, basis, cross, cylinder, cylinderExit, discEllipse, dot, fitAbout, fitFrame,
-  knobDir, len, lerpFrame, perpRef, planeAngle, prism, project, projectDir, ringPoints, scl, sub, unit, viewNameOf, zoomAbout, zoomPanFor,
+  ZOOM_MAX, ZOOM_MIN, add, applyZoomPan, basis, cross, cylinder, cylinderBox, cylinderExit, discEllipse, dot, fitAbout, fitFrame,
+  knobDir, len, lerpFrame, perpRef, planeAngle, prism, project, projectDir, rimOf, ringPoints, scl, sub, unit, viewNameOf, zoomAbout, zoomPanFor,
   type Camera, type Cyl, type Ellipse, type Frame, type V3, type ViewName, type ZoomPan,
 } from './view3d';
 
@@ -36,12 +41,14 @@ const LINK_W = 11; // px, before the size factor
 const SEG_PX = 34; // links are cut into pieces about this long on screen, each depth-sorted on its own
 const LIGHT = { x: -0.5, y: -0.86 }; // screen direction toward the light (y down): tubes and housings are lit from the upper left
 const LIGHT3: V3 = unit([LIGHT.x, -LIGHT.y, 0.75]); // the same light for flat faces, in view space (right, up, toward the viewer)
-const PAD = 40; // px kept free around the arm when it is framed
+const PAD = 40; // px kept free around the simple arm when it is framed (from the joint centres)
+const MODEL_PAD = 24; // the same around the detailed model (from its surface)
 const TURN_PAD = 14; // the same while a joint is turned by hand: the arm may come closer to the edge before the view gives way
 const TURN_MIN = 0.6; // and the view shrinks no further than this under the pointer; what sticks out comes back on release
 const NARROW = 580; // px: a stage narrower than this keeps its toolbar on one row (view, zoom and extras go into one menu)
 const FILL_OV = 0.75; // px each piece's colour fill runs past its ends
 const EDGE_OV = 0.15; // px each piece's outline runs past its ends (less than the fill)
+const HIT_MIN = 13; // px: a joint can always be taken hold of within this radius, however small it looks
 const CLICK_PX = 4; // a press on a joint that moves less than this is a click (select), not a drag (rotate)
 const PRESETS: { key: PosePresetName; label: string; title: string }[] = [
   { key: 'ready', label: 'Ready pose', title: 'Upper arm up, forearm out' },
@@ -58,6 +65,7 @@ const VIEW_OPTIONS: { value: ViewName | 'custom'; label: string; title: string }
 const pct = (u: number | null) => (u == null ? DASH : `${Math.round(u * 100)}%`);
 const STATUS_TEXT: Record<PoseStatus, string> = { ok: 'OK', marginal: 'near its limit', fail: 'over its limit', none: 'N/A' };
 const STATUS_CLASS: Record<PoseStatus, string> = { ok: 'ok', marginal: 'marginal', fail: 'fail', none: 'neutral' };
+const STATUS_TOKEN = { ok: 'ok', marginal: 'warn', fail: 'bad', none: 'ink-2' } as const satisfies Record<PoseStatus, string>;
 
 export { usePrefersReducedMotion } from '../workbench/poseLive';
 
@@ -124,9 +132,11 @@ function PoseStageBody({ arm, res, selectedId, onSelectJoint, anglesOpen }: {
   const { resolvedTheme, state, patchWb, updateArm, dispatch } = useStore();
   const live = usePoseLive();
   const {
-    angles, cam, setCam, showView, viewTarget, zp, setZp, weights, setWeights, playing, setPlaying, stop, setStop, note, setNote, reduced,
-    setOne, applyPreset, poseTarget, holdStill,
+    angles, cam, setCam, showView, viewTarget, zp, setZp, weights, setWeights, plain, setPlain, inside, setInside, playing, setPlaying, stop, setStop,
+    note, setNote, reduced, setOne, applyPreset, poseTarget, holdStill,
   } = live;
+  const phase = useArmModel(!plain);
+  const plan = useArmPlan(!plain && phase !== 'off');
   const statuses = useJointStatuses();
   const joints = arm.joints;
   const uid = useId().replace(/:/g, '');
@@ -206,7 +216,7 @@ function PoseStageBody({ arm, res, selectedId, onSelectJoint, anglesOpen }: {
         <PoseSvg
           arm={arm} pose={pose} cam={cam} zp={zp} W={W} H={H} uid={uid} theme={resolvedTheme} weights={weights} dragging={dragging}
           playing={playing} stop={stop} armBox={armBox} selected={selIndex} statuses={statuses}
-          insets={insets} reduced={reduced}
+          insets={insets} reduced={reduced} plan={plan} ready={phase === 'ready'} inside={inside} angles={angles}
           onOrbit={(c) => { moved(); setCam(c); }}
           onZoomPan={setZp}
           onJoint={(i, deg) => {
@@ -243,7 +253,7 @@ function PoseStageBody({ arm, res, selectedId, onSelectJoint, anglesOpen }: {
             )}
             {!narrow && <ZoomButtons zoom={zp.zoom} zoomBy={zoomBy} fit={fit} />}
             <ViewMenu open={showMenu} setOpen={setShowMenu} trigger={menuBtn} label={narrow ? 'View' : 'Show'} weights={weights} setWeights={setWeights}
-              angles={showAngles} setAngles={toAngles} anglesId={anglesId}
+              angles={showAngles} setAngles={toAngles} anglesId={anglesId} phase={phase} plain={plain} setPlain={setPlain} inside={inside} setInside={setInside}
               onReset={() => { showView('iso'); applyPreset('ready'); }}>
               {narrow && (
                 <div className="pz-menu-cam">
@@ -322,9 +332,12 @@ function ZoomButtons({ zoom, zoomBy, fit }: { zoom: number; zoomBy: (k: number) 
  * Menu of the 3D view: the extras that would crowd the picture by default (weight arrows, joint sliders, reset). On a
  * narrow stage it also holds the camera view and the zoom (`children`), so the toolbar stays on one row.
  */
-function ViewMenu({ open, setOpen, trigger, label, weights, setWeights, angles, setAngles, anglesId, onReset, children }: {
+function ViewMenu({
+  open, setOpen, trigger, label, weights, setWeights, angles, setAngles, anglesId, phase, plain, setPlain, inside, setInside, onReset, children,
+}: {
   open: boolean; setOpen: (o: boolean) => void; trigger: RefObject<HTMLButtonElement | null>; label: string; weights: boolean; setWeights: (v: boolean) => void;
-  angles: boolean; setAngles: (v: boolean) => void; anglesId: string; onReset: () => void; children?: ReactNode;
+  angles: boolean; setAngles: (v: boolean) => void; anglesId: string; phase: ModelPhase; plain: boolean; setPlain: (v: boolean) => void;
+  inside: boolean; setInside: (v: boolean) => void; onReset: () => void; children?: ReactNode;
 }) {
   const wrap = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLDivElement>(null);
@@ -346,20 +359,24 @@ function ViewMenu({ open, setOpen, trigger, label, weights, setWeights, angles, 
     document.addEventListener('keydown', onKey);
     return () => { document.removeEventListener('pointerdown', onDown); document.removeEventListener('keydown', onKey); };
   }, [open, setOpen, trigger]);
-  const item = (text: string, on: boolean, act: () => void, extra?: { 'aria-controls'?: string }) => (
+  const item = (text: string, on: boolean, act: () => void, extra?: { 'aria-controls'?: string }, note?: string) => (
     <button type="button" aria-pressed={on} className="menu-item" onClick={act} {...extra}>
-      <span className={`pz-check${on ? ' is-on' : ''}`} aria-hidden="true">{on ? '✓' : ''}</span>{text}
+      <span className={`pz-check${on ? ' is-on' : ''}`} aria-hidden="true">{on ? '✓' : ''}</span><span>{text}{note && <small>{note}</small>}</span>
     </button>
   );
+  const failed = !plain && phase === 'off';
   return (
     <div className="pz-show" ref={wrap} onBlur={(e) => { if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) setOpen(false); }}>
       <button ref={trigger} type="button" className="btn btn-secondary btn-sm" aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? menuId : undefined}
-        onClick={() => setOpen(!open)} title={children ? 'Camera view, zoom, weight arrows, joint sliders' : 'Weight arrows, joint sliders, reset the view'}>
+        onClick={() => setOpen(!open)} title={children ? 'Camera view, zoom, see inside, arrows, joint sliders' : 'See inside the gearboxes, arrows, joint sliders'}>
         {label} <Icon name="chevron" size={12} />
       </button>
       {open && (
         <div id={menuId} ref={box} className="popover menu pz-show-menu" role="dialog" aria-label="3D view options" onKeyDown={step}>
           {children}
+          {canShowModel() && item('Detailed 3D model', !plain && !failed, () => (failed ? void loadArmModel() : setPlain(!plain)), undefined,
+            failed ? 'It could not be loaded. Select it to try again.' : undefined)}
+          {!plain && phase === 'ready' && item('See inside the gearboxes', inside, () => setInside(!inside))}
           {item('Weight and torque arrows', weights, () => setWeights(!weights))}
           {item('Joint angle sliders', angles, () => { setAngles(!angles); setOpen(false); }, { 'aria-controls': anglesId })}
           <div className="menu-sep" role="separator" />
@@ -418,6 +435,14 @@ interface SvgProps {
   insets?: { top: number; bottom: number };
   /** Reduced motion: the frame jumps instead of gliding */
   reduced: boolean;
+  /** Sizes of the detailed model, or null for the simple drawing */
+  plan: ArmPlan | null;
+  /** The detailed model is ready to be shown (until then the simple drawing stands in, with the model's sizes) */
+  ready: boolean;
+  /** The covers of the gearboxes are see-through */
+  inside: boolean;
+  /** Joint angles the pose was computed from */
+  angles: number[];
   /** A joint was pressed and released without moving (a click) */
   onClickJoint: (i: number) => void;
   onOrbit: (c: Camera) => void;
@@ -427,10 +452,13 @@ interface SvgProps {
 }
 
 const clean = (x: number) => (Number.isFinite(x) && x > 0 ? Math.min(x, 1e7) : 0);
+/** Bending moment of a link at a fraction t of its length, N*m */
+const bendingAt = (lk: PoseResult['links'][number], t: number): number =>
+  (t <= 0.5 ? lk.Mroot_Nm + (lk.Mmid_Nm - lk.Mroot_Nm) * (t / 0.5) : lk.Mmid_Nm + (lk.Mend_Nm - lk.Mmid_Nm) * ((t - 0.5) / 0.5));
 const pts2 = (list: { x: number; y: number }[]) => list.map((q) => `${q.x.toFixed(2)},${q.y.toFixed(2)}`).join(' ');
 
 function PoseSvg({
-  arm, pose, cam, zp, W, H, uid, theme, weights, dragging, playing, stop, armBox, selected, statuses, insets, reduced,
+  arm, pose, cam, zp, W, H, uid, theme, weights, dragging, playing, stop, armBox, selected, statuses, insets, reduced, plan, ready, inside, angles,
   onOrbit, onZoomPan, onJoint, onClickJoint, onDragState,
 }: SvgProps) {
   const { u } = useStore();
@@ -454,11 +482,14 @@ function PoseSvg({
   const turnH = yawBase ? 0.035 * S : 0;
   // The turntable is drawn a little below joint 1, on its own vertical axis (where a joint sits along its axis changes no
   // torque), so a shoulder right above the base is not buried in it; a bracket carries the shoulder. A riser needs none.
-  const standH = yawBase && joints.length > 1 ? Math.max(0, 0.055 * S - L[0]) : 0;
-  const plateH = 0.02 * S;
+  const standH = !plan && yawBase && joints.length > 1 ? Math.max(0, 0.055 * S - L[0]) : 0;
+  const plateH = plan ? plan.base.plate : 0.02 * S;
   const pedestal = yawBase ? 0 : 0.06 * S;
-  const zG = -(standH + turnH + plateH + pedestal);
-  const plateR = baseR * 1.35;
+  const zG = plan ? plan.base.z : -(standH + turnH + plateH + pedestal);
+  const plateR = plan ? plan.base.half * 1.2 : baseR * 1.35;
+  const model = ready ? plan : null; // the detailed model is on screen
+  /** The first joint turns the whole arm about a vertical axis: its housing lies flat above the ground plate. */
+  const flatBase = plan ? plan.joints[0].kind === 'inline' : yawBase;
   const G = Math.max(R, 0.35 * S, plateR * 1.6) * 1.25;
   // grid step: a nice number in the display unit, about 8 cells across
   const gridStep = useMemo(() => {
@@ -473,22 +504,25 @@ function PoseSvg({
   // Framing. Normally: the base, the ready pose and the current pose, so the arm fills the view. While a joint is turned
   // by hand, the frame it started with, shrunk a little about that joint when the arm swings out of it, so the link stays under
   // the pointer. During the sweep: everything the sweep reaches. A change of mode glides. Zoom and pan sit on top of it.
-  const basePts = useMemo<V3[]>(() => [[0, 0, zG], [plateR, 0, zG], [-plateR, 0, zG], [0, plateR, zG], [0, -plateR, zG], [0, 0, colH]], [zG, plateR, colH]);
-  const reachOf = (angles: number[]): V3[] => {
-    const q = computePose(arm, angles);
-    return [...q.joints.map((j) => j.pos_mm as V3), q.tip_mm as V3];
+  const point = (c: V3): Ball => ({ c, r: 0 });
+  const baseBalls = useMemo<Ball[]>(() => (plan ? [] : ([[0, 0, zG], [plateR, 0, zG], [-plateR, 0, zG], [0, plateR, zG], [0, -plateR, zG], [0, 0, colH]] as V3[]).map(point)), [plan, zG, plateR, colH]);
+  const reachOf = (at: number[]): Ball[] => {
+    if (plan) return ballsAt(plan, bodyFrames(plan, at));
+    const q = computePose(arm, at);
+    return [...q.joints.map((j) => point(j.pos_mm as V3)), point(q.tip_mm as V3)];
   };
-  const readyPts = useMemo(() => reachOf(clampPose(joints, posePreset(joints, 'ready')).angles), [arm]); // eslint-disable-line react-hooks/exhaustive-deps
-  const sweepPts = useMemo(() => {
+  const readyBalls = useMemo(() => reachOf(clampPose(joints, posePreset(joints, 'ready')).angles), [arm, plan]); // eslint-disable-line react-hooks/exhaustive-deps
+  const sweepBalls = useMemo(() => {
     if (!playing) return [];
     const keys = sweepPoses(joints);
     return Array.from({ length: 48 }, (_, k) => reachOf(clampPose(joints, sweepAngles(joints, keys, (k / 48) * SEG_S * keys.length)).angles)).flat();
-  }, [playing, arm]); // eslint-disable-line react-hooks/exhaustive-deps
-  const posePts: V3[] = [...pose.joints.map((j) => j.pos_mm as V3), pose.tip_mm as V3];
+  }, [playing, arm, plan]); // eslint-disable-line react-hooks/exhaustive-deps
+  const poseBalls = useMemo(() => reachOf(angles), [arm, plan, angles]); // eslint-disable-line react-hooks/exhaustive-deps
+  const rims = (list: Ball[]): V3[] => list.flatMap((q) => rimOf(b, q.c, q.r));
   const it = insets ?? { top: 0, bottom: 0 };
   const availH = Math.max(120, H - it.top - it.bottom);
   const lower = (q: Frame): Frame => ({ ...q, oy: q.oy + it.top });
-  const fitted = lower(fitFrame(b, [...basePts, ...(playing ? sweepPts : readyPts), ...posePts], W, availH, PAD));
+  const fitted = lower(fitFrame(b, rims([...baseBalls, ...(playing ? sweepBalls : readyBalls), ...poseBalls]), W, availH, plan ? MODEL_PAD : PAD));
   const mode = grab >= 0 ? 'turn' : playing ? 'sweep' : 'rest';
   const lastMode = useRef(mode);
   const shown = useRef<Frame | null>(null); // the frame drawn last, before zoom and pan
@@ -502,10 +536,15 @@ function PoseSvg({
     move.current = mode === 'turn' || reduced || stay.current || !shown.current ? null : { from: shown.current, k: 0 };
     stay.current = false;
   }
+  /** Where the housing of a joint sits: the first one lies below its joint centre, along its own axis. */
+  const centreOf = (i: number): V3 => {
+    const pj = pose.joints[i];
+    if (plan) return add(pj.pos_mm as V3, scl(pj.axis as V3, plan.joints[i].shift));
+    return i === 0 && yawBase ? [0, 0, -standH - turnH / 2] : (pj.pos_mm as V3);
+  };
   let base = fitted;
   if (turnFrom.current && pose.joints[grab]) {
-    const about: V3 = grab === 0 && yawBase ? [0, 0, -standH - turnH / 2] : (pose.joints[grab].pos_mm as V3);
-    base = fitAbout({ ...turnFrom.current, b }, about, posePts, { x1: TURN_PAD, x2: W - TURN_PAD, y1: it.top + TURN_PAD, y2: it.top + availH - TURN_PAD }, TURN_MIN);
+    base = fitAbout({ ...turnFrom.current, b }, centreOf(grab), rims(poseBalls), { x1: TURN_PAD, x2: W - TURN_PAD, y1: it.top + TURN_PAD, y2: it.top + availH - TURN_PAD }, TURN_MIN);
   } else if (move.current) base = lerpFrame(move.current.from, fitted, move.current.k);
   shown.current = base;
   const fittedRef = useRef(fitted);
@@ -534,7 +573,8 @@ function PoseSvg({
   // Joints, links and arrows are drawn in screen px. They grow with the stage and (more slowly) with the zoom, so a large
   // screen does not show a spindly arm. A joint's radius also grows a little with its mass.
   const K = Math.max(0.9, Math.min(1.35, Math.min(W, H) / 560)) * Math.sqrt(Math.max(0.5, Math.min(4, zp.zoom)));
-  const linkW = LINK_W * K;
+  /** Width of link i on screen */
+  const linkW = (i: number) => (plan ? Math.max(1.5, plan.links[i].d * f.scale) : LINK_W * K);
   const jm = joints.map((j) => clean(j.mass_g));
   const maxM = Math.max(1, ...jm);
   const rJ = jm.map((m) => (11 + 7 * Math.sqrt(m / maxM)) * K);
@@ -546,9 +586,10 @@ function PoseSvg({
   const Z: V3 = [0, 0, 1];
   const house = pose.joints.map((pj, i) => {
     const m = joints[i].motion;
-    if (i === 0 && m === 'yaw') return { c: [0, 0, -standH - turnH / 2] as V3, a: Z, r: Math.max(6, toPx(baseR)), h: Math.max(1.5, toPx(turnH / 2)) };
-    const c = pj.pos_mm as V3;
+    const c = centreOf(i);
     const a = pj.axis as V3;
+    if (plan) return { c, a, r: Math.max(2, toPx(plan.joints[i].R)), h: Math.max(1, toPx(plan.joints[i].half)) };
+    if (i === 0 && m === 'yaw') return { c, a: Z, r: Math.max(6, toPx(baseR)), h: Math.max(1.5, toPx(turnH / 2)) };
     if (m === 'pitch') return { c, a, r: rJ[i], h: rJ[i] * 0.6 };
     if (m === 'yaw') return { c, a, r: rJ[i], h: rJ[i] * 0.4 };
     return { c, a, r: Math.max(7.5 * K, rJ[i] * 0.8), h: 4 * K };
@@ -761,7 +802,7 @@ function PoseSvg({
   // ground plane, grid and the shadow of the arm (always behind: the camera never looks from below)
   const gridLines: ReactNode[] = [];
   const nCells = Math.round((2 * Gr) / gridStep);
-  for (let k = 0; k <= nCells && nCells <= 60; k++) {
+  for (let k = 0; !model && k <= nCells && nCells <= 60; k++) {
     const c = -Gr + k * gridStep;
     const a1 = P([c, -Gr, zG]); const a2 = P([c, Gr, zG]);
     const b1 = P([-Gr, c, zG]); const b2 = P([Gr, c, zG]);
@@ -769,7 +810,7 @@ function PoseSvg({
   }
   const flat = Math.abs(tor[2]) > 0.08;
   const onGround = (v: V3): V3 => [v[0], v[1], zG];
-  const shadow: ReactNode = flat ? (
+  const shadow: ReactNode = flat && !model ? (
     <g className="pz-shadow" pointerEvents="none">
       {pose.links.map((lk, i) => {
         // only what is above the ground throws a shadow on it
@@ -779,22 +820,25 @@ function PoseSvg({
         if (v1[2] < zG) v1 = cut(v1, v2);
         else if (v2[2] < zG) v2 = cut(v2, v1);
         const q1 = P(onGround(v1)); const q2 = P(onGround(v2));
-        return <line key={`s${i}`} x1={q1.x} y1={q1.y} x2={q2.x} y2={q2.y} strokeWidth={linkW} />;
+        return <line key={`s${i}`} x1={q1.x} y1={q1.y} x2={q2.x} y2={q2.y} strokeWidth={linkW(i)} />;
       })}
       {pose.joints.map((pj, i) => {
         if (pj.pos_mm[2] < zG) return null;
         const q = P(onGround(pj.pos_mm as V3));
-        return <ellipse key={`sj${i}`} cx={q.x} cy={q.y} rx={rJ[i] * 1.1} ry={rJ[i] * 1.1 * Math.abs(tor[2])} />;
+        const r = (plan ? house[i].r : rJ[i]) * 1.1;
+        return <ellipse key={`sj${i}`} cx={q.x} cy={q.y} rx={r} ry={r * Math.abs(tor[2])} />;
       })}
     </g>
   ) : null;
 
   // the base: a plate on the ground, and the pedestal of a first joint that is not a yaw
   const cylNode = (id: string, c: Cyl) => <g className="pz-base">{farEnd(id, c.back)}{side(id, c, 'pz-neutral')}{ell(c.front, 'pz-cap')}</g>;
-  items.push({ depth: -1e12, key: 'plate', node: cylNode('plate', cylinder(f, [0, 0, zG + plateH / 2], Z, Math.max(3, toPx(plateR)), Math.max(1, toPx(plateH / 2)))) });
-  if (!yawBase) {
-    const c: V3 = [0, 0, -pedestal / 2];
-    items.push({ depth: P(c).depth, key: 'ped', node: cylNode('ped', cylinder(f, c, Z, Math.max(3, toPx(baseR * 0.45)), Math.max(1, toPx(pedestal / 2)))) });
+  if (!model) items.push({ depth: -1e12, key: 'plate', node: cylNode('plate', cylinder(f, [0, 0, zG + plateH / 2], Z, Math.max(3, toPx(plateR)), Math.max(1, toPx(plateH / 2)))) });
+  if (!model && (plan || !yawBase)) {
+    const top = plan ? (flatBase ? plan.joints[0].shift - plan.joints[0].half : 0) : 0;
+    const c: V3 = [0, 0, (zG + plateH + top) / 2];
+    const r = plan ? plan.joints[0].R * 0.5 : baseR * 0.45;
+    items.push({ depth: P(c).depth, key: 'ped', node: cylNode('ped', cylinder(f, c, Z, Math.max(3, toPx(r)), Math.max(1, toPx((top - zG - plateH) / 2)))) });
   }
 
   const depthAt = house.map((h) => P(h.c).depth);
@@ -803,9 +847,9 @@ function PoseSvg({
   if (standH > 0) {
     const onNext = joints[1].motion === 'pitch' && toPx(L[0]) < 4;
     const a = onNext ? house[1].a : ([0, 1, 0] as V3);
-    const w = mm(onNext ? house[1].r : linkW);
+    const w = mm(onNext ? house[1].r : linkW(0));
     const foot = Math.max(w * 0.9, baseR * 0.62);
-    const faces = prism([0, 0, 0], unit(cross(Z, a)), Z, [[-foot, -standH], [foot, -standH], [w * 0.72, 0], [-w * 0.72, 0]], mm(onNext ? house[1].h * 0.62 : linkW * 0.6));
+    const faces = prism([0, 0, 0], unit(cross(Z, a)), Z, [[-foot, -standH], [foot, -standH], [w * 0.72, 0], [-w * 0.72, 0]], mm(onNext ? house[1].h * 0.62 : linkW(0) * 0.6));
     const table = P([0, 0, -standH]).depth; // the turntable's top, which it stands on
     items.push({
       // its top is inside the shoulder's housing, so the housing is drawn over it; on its own, at its own depth
@@ -824,6 +868,7 @@ function PoseSvg({
   pose.links.forEach((lk, i) => {
     const full = toPx(lk.length_mm);
     if (full <= 0) return;
+    const wide = linkW(i);
     const A3 = lk.from_mm as V3;
     const B3 = lk.to_mm as V3;
     const dir = lk.dir as V3;
@@ -831,7 +876,7 @@ function PoseSvg({
     const into = 3 * K; // px each end reaches into its housing
     const hA = house[i];
     const hB = house[i + 1];
-    const cutA = i === 0 && yawBase ? 0 : Math.max(0, cylinderExit(hA.a, hA.r, hA.h, dir) - into);
+    const cutA = i === 0 && flatBase ? 0 : Math.max(0, cylinderExit(hA.a, hA.r, hA.h, dir) - into);
     const cutB = hB ? Math.max(0, cylinderExit(hB.a, hB.r, hB.h, dir) - into) : payload > 0 ? boxPx * 0.3 : 0;
     const tA = cutA / full;
     const tB = 1 - cutB / full;
@@ -839,9 +884,29 @@ function PoseSvg({
     const A = P(at(tA));
     const B = P(at(tB));
     const lenPx = Math.hypot(B.x - A.x, B.y - A.y);
+    // where labels must not go: boxes along the tube
+    const nb = Math.max(1, Math.ceil(lenPx / 16));
+    for (let k = 0; k < nb; k++) {
+      const a1 = { x: A.x + ((B.x - A.x) * k) / nb, y: A.y + ((B.y - A.y) * k) / nb };
+      const a2 = { x: A.x + ((B.x - A.x) * (k + 1)) / nb, y: A.y + ((B.y - A.y) * (k + 1)) / nb };
+      linkObstacles.push({
+        x1: Math.min(a1.x, a2.x) - wide / 2, x2: Math.max(a1.x, a2.x) + wide / 2, y1: Math.min(a1.y, a2.y) - wide / 2, y2: Math.max(a1.y, a2.y) + wide / 2,
+      });
+    }
     const n = Math.max(1, Math.min(24, Math.ceil(lenPx / segPx)));
-    const Mat = (t: number) => (t <= 0.5 ? lk.Mroot_Nm + (lk.Mmid_Nm - lk.Mroot_Nm) * (t / 0.5) : lk.Mmid_Nm + (lk.Mend_Nm - lk.Mmid_Nm) * ((t - 0.5) / 0.5));
-    const colorAt = (k: number) => forceColor(Mat(tA + (tB - tA) * k) / Mref, theme); // k 0..1 from A to B
+    if (model) {
+      // the model shows the link: only the areas that take the pointer are left to draw
+      for (let k = 0; k < n; k++) {
+        const s0 = P(at(tA + ((tB - tA) * k) / n));
+        const s1 = P(at(tA + ((tB - tA) * (k + 1)) / n));
+        items.push({
+          depth: (s0.depth + s1.depth) / 2, key: `l${i}-${k}`,
+          node: <line className="pz-link pz-link-hit" x1={s0.x} y1={s0.y} x2={s1.x} y2={s1.y} strokeWidth={Math.max(22, wide)} onPointerDown={startJoint(i)} data-joint={i} />,
+        });
+      }
+      return;
+    }
+    const colorAt = (k: number) => forceColor(bendingAt(lk, tA + (tB - tA) * k) / Mref, theme); // k 0..1 from A to B
     const ramp = `l${i}`;
     shades.push(
       <linearGradient key={ramp} id={`${uid}-${ramp}`} gradientUnits="userSpaceOnUse" x1={A.x} y1={A.y} x2={B.x} y2={B.y}>
@@ -853,7 +918,7 @@ function PoseSvg({
     const uy = lenPx > 1e-9 ? (B.y - A.y) / lenPx : 0;
     const s = -uy * LIGHT.x + ux * LIGHT.y >= 0 ? 1 : -1;
     const [nx, ny] = [-uy * s, ux * s];
-    const EW = linkW + 2.5;
+    const EW = wide + 2.5;
     const freeTip = i === joints.length - 1 && payload <= 0 && dot(dir, tor) > 0; // an open tube end that faces the viewer
     for (let k = 0; k < n; k++) {
       const t0 = tA + ((tB - tA) * k) / n;
@@ -867,41 +932,35 @@ function PoseSvg({
         <line className={cls} x1={s0.x + nx * o - ux * FILL_OV} y1={s0.y + ny * o - uy * FILL_OV} x2={s1.x + nx * o + ux * FILL_OV} y2={s1.y + ny * o + uy * FILL_OV} strokeWidth={w} />
       );
       // the round end of the tube, drawn under it: only the curve where it enters its housing shows
-      const end = (t: number, k2: number) => ell(discEllipse(f, at(t), dir, linkW / 2), 'pz-link-cap', colorAt(k2));
+      const end = (t: number, k2: number) => ell(discEllipse(f, at(t), dir, wide / 2), 'pz-link-cap', colorAt(k2));
       items.push({
         depth: P(mid).depth, key: `l${i}-${k}`,
         node: (
           <g className={`pz-link${hot === i ? ' is-hot' : ''}`} onPointerDown={startJoint(i)} data-joint={i}>
-            <line className="pz-link-hit" x1={s0.x} y1={s0.y} x2={s1.x} y2={s1.y} strokeWidth={Math.max(22, linkW * 2)} />
+            <line className="pz-link-hit" x1={s0.x} y1={s0.y} x2={s1.x} y2={s1.y} strokeWidth={Math.max(22, wide * 2)} />
             {k === 0 && end(t0, 0)}
             {k === n - 1 && end(t1, 1)}
             <line className="pz-link-edge" x1={s0.x - ux * EDGE_OV} y1={s0.y - uy * EDGE_OV} x2={s1.x + ux * EDGE_OV} y2={s1.y + uy * EDGE_OV} strokeWidth={EW} />
-            <line x1={s0.x - ux * FILL_OV} y1={s0.y - uy * FILL_OV} x2={s1.x + ux * FILL_OV} y2={s1.y + uy * FILL_OV} stroke={lenPx > 1 ? paint(ramp) : colorAt(0)} strokeWidth={linkW} />
-            {lenPx > 1 && band(linkW * 0.2, linkW * 0.22, 'pz-link-hl')}
-            {lenPx > 1 && band(-linkW * 0.34, linkW * 0.32, 'pz-link-sh')}
+            <line x1={s0.x - ux * FILL_OV} y1={s0.y - uy * FILL_OV} x2={s1.x + ux * FILL_OV} y2={s1.y + uy * FILL_OV} stroke={lenPx > 1 ? paint(ramp) : colorAt(0)} strokeWidth={wide} />
+            {lenPx > 1 && band(wide * 0.2, wide * 0.22, 'pz-link-hl')}
+            {lenPx > 1 && band(-wide * 0.34, wide * 0.32, 'pz-link-sh')}
             {freeTip && k === n - 1 && end(t1, 1)}
           </g>
         ),
       });
     }
-    // where labels must not go: boxes along the tube
-    const nb = Math.max(1, Math.ceil(lenPx / 16));
-    for (let k = 0; k < nb; k++) {
-      const a1 = { x: A.x + ((B.x - A.x) * k) / nb, y: A.y + ((B.y - A.y) * k) / nb };
-      const a2 = { x: A.x + ((B.x - A.x) * (k + 1)) / nb, y: A.y + ((B.y - A.y) * (k + 1)) / nb };
-      linkObstacles.push({
-        x1: Math.min(a1.x, a2.x) - linkW / 2, x2: Math.max(a1.x, a2.x) + linkW / 2, y1: Math.min(a1.y, a2.y) - linkW / 2, y2: Math.max(a1.y, a2.y) + linkW / 2,
-      });
-    }
   });
 
+  /** The direction across an axis that points up on screen. */
+  const upOf = (a: V3): V3 => {
+    const e = sub(b.up, scl(a, dot(b.up, a)));
+    return len(e) > 0.2 ? unit(e) : perpRef(a);
+  };
   /** Points of an arc about joint i's axis, `gap` px outside its housing, centred on the screen-up side; `off` mm along the axis. */
   const arcPts = (i: number, gap: number, spanDeg: number, off = 0, n = 28): V3[] => {
     const h = house[i];
-    let e1 = sub(b.up, scl(h.a, dot(b.up, h.a)));
-    e1 = len(e1) > 0.2 ? unit(e1) : perpRef(h.a);
     const half = (spanDeg / 2) * RAD;
-    return ringPoints(add(h.c, scl(h.a, off)), h.a, mm(h.r + gap), e1, -half, half, n);
+    return ringPoints(add(h.c, scl(h.a, off)), h.a, mm(h.r + gap), upOf(h.a), -half, half, n);
   };
   /** Arrowhead at the end of a projected polyline, or nothing when the end points at the viewer. */
   const arrow = (list: { x: number; y: number }[], cls: string, size = K) => {
@@ -919,6 +978,7 @@ function PoseSvg({
   const plateRy = plateRx * Math.abs(tor[2]) + toPx(plateH / 2) * Math.sqrt(Math.max(0, 1 - tor[2] ** 2));
   const obstacles: Box[] = [{ x1: plateC.x - plateRx, x2: plateC.x + plateRx, y1: plateC.y - plateRy, y2: plateC.y + plateRy }];
   const marks: ReactNode[] = [];
+  let turnRing = null as TurnRing | null; // drawn by the model
   pose.joints.forEach((pj, i) => {
     const j = joints[i];
     const h = house[i];
@@ -937,13 +997,20 @@ function PoseSvg({
     const share = pj.Tstatic_Nm > 1e-12 ? Math.min(1, pj.absTau_Nm / pj.Tstatic_Nm) : 0;
     if (weights && pj.absTau_Nm > 1e-9 && share > 0.005) {
       const off = j.motion === 'pitch' ? cy.frontSign * mm(h.h * 0.9) : 0;
-      const list = arcPts(i, 6 * K, 50 + 230 * share, off);
+      const list = arcPts(i, (selected === i ? 13 : 6) * K, 50 + 230 * share, off);
       if (pj.tau_Nm < 0) list.reverse();
       const s2 = list.map(P);
-      arc = <g className="pz-arc" aria-hidden="true"><polyline className="dr-motion" points={pts2(s2)} />{arrow(s2, 'dr-motion-head')}</g>;
+      arc = (
+        <g className={`pz-arc${model ? ' is-over' : ''}`} aria-hidden="true">
+          {model && <polyline className="pz-halo" points={pts2(s2)} />}
+          <polyline className="dr-motion" points={pts2(s2)} />{arrow(s2, 'dr-motion-head')}
+        </g>
+      );
     }
-    // the joint under the pointer: a ring with two arrowheads that shows how it turns (depth-sorted, so it passes behind the arm)
-    if (isHot) {
+    // the joint under the pointer: a ring with two arrowheads that shows how it turns (it passes behind the arm)
+    if (isHot && model) {
+      turnRing = { c: h.c, a: h.a, mid: upOf(h.a), r: mm(h.r + 13 * K), w: mm(2.4), color: MODEL_TOKENS[theme].accent };
+    } else if (isHot) {
       const list = arcPts(i, 13 * K, 290, 0, 36);
       const s2 = list.map(P);
       for (let k = 0; k + 1 < list.length; k++) {
@@ -957,31 +1024,53 @@ function PoseSvg({
     const atStop = stop?.i === i;
     const status = statuses[i];
     const flagged = needsWork(status);
-    // Three depth-sorted parts, so a joint interleaves correctly with an overlapping neighbour: the back cap at the back
-    // cap's depth, the side at the centre, the front cap (bolts, torque arc, stop ring) at the front cap's depth.
     const press = startJoint(i);
-    items.push({
-      depth: P(sub(h.c, capOff)).depth, key: `j${i}b`,
-      node: <g className={`pz-jpart ${st}${isHot ? ' is-hot' : ''}`} onPointerDown={press} data-joint={i}>{farEnd(`j${i}`, cy.back)}</g>,
-    });
-    items.push({
-      depth: depthAt[i], key: `j${i}s`,
-      node: <g className={`pz-jpart ${st}${isHot ? ' is-hot' : ''}`} onPointerDown={press} data-joint={i}>{side(`j${i}`, cy, st)}</g>,
-    });
-    items.push({
-      depth: P(add(h.c, capOff)).depth + 1e-9, key: `j${i}f`,
-      node: (
-        <g className={`pz-jgrp${atStop ? ' is-stop' : ''}${isHot ? ' is-hot' : ''}`} onPointerDown={press} data-joint={i}>
-          <title>{`J${i + 1}${j.name.trim() ? ` ${j.name.trim()}` : ''}: ${u.fu('torque', pj.absTau_Nm, { fixed: true })} in this pose, ${pct(pj.util)} of its design torque (${u.fu('torque', pj.Tdes_Nm, { fixed: true })}).${flagged ? ` ${j.drive === 'servo' ? 'Servo' : 'Gearbox'}: ${plainStatus(status).toLowerCase()}.` : ''} Click for its details, drag to turn it.`}</title>
-          <g className={st}>{ell(cy.front, 'pz-cap')}{face}</g>
-          {arc}
-          {atStop && <circle className="pz-stop" cx={cs.x} cy={cs.y} r={h.r + 4} />}
-        </g>
-      ),
-    });
+    const title = (
+      <title>{`J${i + 1}${j.name.trim() ? ` ${j.name.trim()}` : ''}: ${u.fu('torque', pj.absTau_Nm, { fixed: true })} in this pose, ${pct(pj.util)} of its design torque (${u.fu('torque', pj.Tdes_Nm, { fixed: true })}).${flagged ? ` ${j.drive === 'servo' ? 'Servo' : 'Gearbox'}: ${plainStatus(status).toLowerCase()}.` : ''} Click for its details, drag to turn it.`}</title>
+    );
+    const stopRing = atStop ? <circle className="pz-stop" cx={cs.x} cy={cs.y} r={h.r + 4} /> : null;
+    if (model) {
+      // the model shows the joint: only the areas that take the pointer are left to draw (its housing and its motor)
+      const drums = drumsOf(model.joints[i]).map((d) => cylinder(f, add(h.c, scl(h.a, (d.z0 + d.z1) / 2)), h.a, Math.max(HIT_MIN, toPx(d.r)), toPx((d.z1 - d.z0) / 2)));
+      items.push({
+        depth: depthAt[i], key: `j${i}`,
+        node: (
+          <g className="pz-jgrp" onPointerDown={press} data-joint={i}>
+            {title}
+            {drums.map((c, k) => <g key={k}>{ell(c.back, 'pz-hit')}<polygon className="pz-hit" points={c.side.map((q) => q.join(',')).join(' ')} />{ell(c.front, 'pz-hit')}</g>)}
+          </g>
+        ),
+      });
+      obstacles.push(...drums.map(cylinderBox));
+      if (arc) marks.push(<g key={`arc${i}`}>{arc}</g>);
+      if (stopRing) marks.push(<g key={`stop${i}`}>{stopRing}</g>);
+    } else {
+      // Three depth-sorted parts, so a joint interleaves correctly with an overlapping neighbour: the back cap at the back
+      // cap's depth, the side at the centre, the front cap (bolts, torque arc, stop ring) at the front cap's depth.
+      items.push({
+        depth: P(sub(h.c, capOff)).depth, key: `j${i}b`,
+        node: <g className={`pz-jpart ${st}${isHot ? ' is-hot' : ''}`} onPointerDown={press} data-joint={i}>{farEnd(`j${i}`, cy.back)}</g>,
+      });
+      items.push({
+        depth: depthAt[i], key: `j${i}s`,
+        node: <g className={`pz-jpart ${st}${isHot ? ' is-hot' : ''}`} onPointerDown={press} data-joint={i}>{side(`j${i}`, cy, st)}</g>,
+      });
+      items.push({
+        depth: P(add(h.c, capOff)).depth + 1e-9, key: `j${i}f`,
+        node: (
+          <g className={`pz-jgrp${atStop ? ' is-stop' : ''}${isHot ? ' is-hot' : ''}`} onPointerDown={press} data-joint={i}>
+            {title}
+            <g className={st}>{ell(cy.front, 'pz-cap')}{face}</g>
+            {arc}
+            {stopRing}
+          </g>
+        ),
+      });
+    }
 
     // marks on top of the arm: the selection halo, and a "!" on a joint whose gearbox (or servo) needs work
-    const tall = i === 0 && yawBase ? h.r * Math.abs(tor[2]) + h.h * Math.sqrt(Math.max(0, 1 - tor[2] ** 2)) : h.r; // half height of the housing on screen
+    const atBase = i === 0 && flatBase;
+    const tall = atBase ? h.r * Math.abs(tor[2]) + h.h * Math.sqrt(Math.max(0, 1 - tor[2] ** 2)) : h.r; // half height of the housing on screen
     if (selected === i && !isHot) marks.push(<ellipse key={`sel${i}`} className="pz-selring" cx={cs.x} cy={cs.y} rx={h.r + 7} ry={Math.min(h.r, tall) + 7} />);
     const flagR = 7.5 * Math.min(1.2, K);
     const fx = cs.x + h.r * 0.78;
@@ -995,13 +1084,12 @@ function PoseSvg({
       );
       obstacles.push({ x1: fx - flagR - 1, x2: fx + flagR + 1, y1: fy - flagR - 1, y2: fy + flagR + 1 });
     }
-    obstacles.push({ x1: cs.x - h.r - 3, x2: cs.x + h.r + 3, y1: cs.y - tall - 3, y2: cs.y + tall + 3 });
+    if (!model) obstacles.push({ x1: cs.x - h.r - 3, x2: cs.x + h.r + 3, y1: cs.y - tall - 3, y2: cs.y + tall + 3 });
 
     // its label: the share of its design torque; its name too when it is selected or under the pointer; its angle while it turns
     const named = (selected === i || isHot) && j.name.trim() ? ` ${j.name.trim()}` : '';
     const text = grab === i ? `J${i + 1} ${Math.round(pj.angleDeg)}°${atStop ? ' limit' : ''}, ${pct(pj.util)}` : `J${i + 1}${named} ${pct(pj.util)}`;
     // a joint zoomed or panned out of the view gets no label
-    const atBase = i === 0 && yawBase;
     if (cs.x >= 0 && cs.x <= W && cs.y >= 0 && cs.y <= H) labelReqs.push({
       key: i, ax: cs.x, ay: cs.y, r: atBase ? plateRx : h.r + (selected === i && !isHot ? 9 : isHot ? 14 * K : 3), full: text, short: grab === i ? text : `J${i + 1} ${pct(pj.util)}`,
       importance: isHot ? 2e9 : selected === i ? 1e9 : pj.util ?? -1, keepFull: isHot || selected === i,
@@ -1017,20 +1105,25 @@ function PoseSvg({
     const axis = pose.joints[TIP - 1].axis as V3;
     const e2 = Math.abs(dot(axis, dir)) < 0.9 ? unit(sub(axis, scl(dir, dot(axis, dir)))) : perpRef(dir);
     const hs = mm(boxPx);
-    const c = add(tip, scl(dir, hs * 0.7)); // the tool ends just inside it
+    const c = model ? tip : add(tip, scl(dir, hs * 0.7)); // the simple tool ends just inside the block
     const ps = P(c);
-    if (payload > 0) {
+    // half width of the tool on screen
+    const rt = plan ? Math.max(8, toPx(plan.tool.open + 1.5 * plan.tool.finger.t)) : 13 * K;
+    if (payload > 0 && !model) {
       items.push({
         depth: ps.depth + 1e-6, key: 'payload',
         node: <g className="pz-payload">{solid(prism(c, dir, e2, [[-hs, -hs], [hs, -hs], [hs, hs], [-hs, hs]], hs))}</g>,
       });
     }
-    obstacles.push({ x1: ps.x - 13 * K, x2: ps.x + 13 * K, y1: ps.y - 13 * K, y2: ps.y + 13 * K });
+    if (model) {
+      const { palmFace, palm, finger } = model.tool;
+      obstacles.push(cylinderBox(cylinder(f, add(tip, scl(dir, (finger.past - palmFace - palm) / 2)), dir, rt, toPx((finger.past + palmFace + palm) / 2))));
+    } else obstacles.push({ x1: ps.x - rt, x2: ps.x + rt, y1: ps.y - rt, y2: ps.y + rt });
     if (ps.x >= 0 && ps.x <= W && ps.y >= 0 && ps.y <= H) {
       const name = payload > 0 ? 'Payload' : 'Tool tip';
       labelReqs.push({
-        key: TIP, ax: ps.x, ay: ps.y, r: 13 * K, full: payload > 0 ? `${name} ${u.fu('mass', payload, { trim: true })}` : name, short: name,
-        importance: -2, keepFull: false,
+        key: TIP, ax: ps.x, ay: ps.y, r: rt, full: payload > 0 ? `${name} ${u.fu('mass', payload, { trim: true })}` : name, short: name,
+        importance: -2, keepFull: false, maxLead: 45,
       });
     }
   }
@@ -1043,7 +1136,9 @@ function PoseSvg({
     pose.masses.forEach((m, k) => {
       if (!(m.mass_g > 0)) return;
       const s0 = P(m.pos_mm as V3);
-      const Lpx = (10 + 34 * (m.mass_g / mmax)) * K;
+      // over the model an arrow reaches past the housing (or the tool) it starts in, so it can be read
+      const past = model ? (m.kind === 'joint' ? house[m.index].r * 0.92 : m.kind === 'payload' ? toPx(model.tool.payload) : 0) : 0;
+      const Lpx = past + (10 + 34 * (m.mass_g / mmax)) * K;
       let node: ReactNode;
       if (dl < 0.15) {
         node = <g className="pz-weight" pointerEvents="none"><circle cx={s0.x} cy={s0.y} r={4} /><path d={`M${s0.x - 2.6} ${s0.y - 2.6} l5.2 5.2 m0 -5.2 l-5.2 5.2`} /></g>;
@@ -1052,9 +1147,10 @@ function PoseSvg({
         const ey = s0.y + (down.y / f.scale) * Lpx;
         const ang = Math.atan2(ey - s0.y, ex - s0.x) / RAD;
         node = (
-          <g className="pz-weight" pointerEvents="none">
+          <g className={`pz-weight${model ? ' is-over' : ''}`} pointerEvents="none">
+            {model && <line className="pz-halo" x1={s0.x} y1={s0.y} x2={ex} y2={ey} />}
             <line x1={s0.x} y1={s0.y} x2={ex} y2={ey} />
-            <path d="M0 0 L-6 -2.8 L-6 2.8 Z" transform={`translate(${ex} ${ey}) rotate(${ang})`} />
+            <path d="M0 0 L-6 -2.8 L-6 2.8 Z" transform={`translate(${ex} ${ey}) rotate(${ang})${model ? ' scale(1.35)' : ''}`} />
           </g>
         );
       }
@@ -1075,18 +1171,30 @@ function PoseSvg({
   const worst = pose.worstJoint;
   const aria = `Arm in 3D at the chosen pose. ${pose.joints.map((pj, i) => `J${i + 1} ${Math.round(pj.angleDeg)} degrees, ${u.fu('torque', pj.absTau_Nm, { fixed: true })}, ${pct(pj.util)} of its design torque`).join('; ')}.${worst >= 0 ? ` Highest: J${worst + 1}.` : ''}`;
 
-  return (
+  // what the model is painted with: the load of each joint in this pose and the bending along each link
+  const look = useMemo<Look | null>(() => {
+    if (!model) return null;
+    const t = MODEL_TOKENS[theme];
+    return {
+      theme, hot, inside, joints: pose.joints.map((pj) => t[STATUS_TOKEN[pj.status]]),
+      link: (i, k) => forceColor(bendingAt(pose.links[i], k) / Mref, theme), grid: { step: gridStep, half: Gr, line: t.rule },
+    };
+  }, [model, theme, hot, inside, pose, Mref, gridStep, Gr]);
+
+  const drawing = (
     <svg ref={svgRef} className={`pz-svg${dragging ? ` is-${dragging}` : ''}`} width={W} height={H} viewBox={`0 0 ${W} ${H}`}
       role="img" aria-label={aria}
       onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp} onLostPointerCapture={onUp} onPointerLeave={() => setHover(-1)}
       onAuxClick={(e) => e.preventDefault()}>
       <defs>{shades}</defs>
       <rect className="pz-bg" x={0} y={0} width={W} height={H} onPointerDown={startBackground} />
-      <g className="pz-ground" pointerEvents="none">
-        <g className="pz-grid">{gridLines}</g>
-        {shadow}
+      <g className={plan && !model ? 'pz-standin' : undefined}>
+        <g className="pz-ground" pointerEvents="none">
+          <g className="pz-grid">{gridLines}</g>
+          {shadow}
+        </g>
+        {items.map((it) => <g key={it.key}>{it.node}</g>)}
       </g>
-      {items.map((it) => <g key={it.key}>{it.node}</g>)}
       <g pointerEvents="none">{marks}</g>
       <g className="dr-labels pz-labels" pointerEvents="none">
         {placed.map((pl) => (
@@ -1098,6 +1206,12 @@ function PoseSvg({
       </g>
       <text className="pz-caption" x={8} y={capY}>{`Grid ${u.fu('length', gridStep, { dp: 0, trim: true })}`}</text>
     </svg>
+  );
+  return (
+    <>
+      {model && look && <ArmModel plan={model} angles={angles} look={look} ring={turnRing} frame={f} W={W} H={H} />}
+      {drawing}
+    </>
   );
 }
 

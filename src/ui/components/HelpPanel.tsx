@@ -27,6 +27,7 @@ const MOVES: { do: string; get: string }[] = [
   { do: 'Click a joint', get: 'opens its details' },
   { do: 'Drag the background', get: 'looks around; hold Shift to move the picture' },
   { do: 'Scroll or pinch', get: 'zooms' },
+  { do: 'See inside the gearboxes', get: 'in the menu above the view: makes the covers clear, so you see the discs and pins turn' },
 ];
 const KEYS: { keys: string; get: string }[] = [
   { keys: 'Ctrl + Z', get: 'undo the last change (Ctrl + Shift + Z: redo)' },

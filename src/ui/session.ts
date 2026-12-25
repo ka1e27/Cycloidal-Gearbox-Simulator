@@ -53,6 +53,10 @@ export interface PoseViewState {
   el: number;
   /** Show the weight arrows */
   weights: boolean;
+  /** The simple drawing instead of the detailed 3D model */
+  plain?: true;
+  /** The covers of the gearboxes are see-through */
+  inside?: true;
   /** View zoom (0.25..8) and pan (px) on top of the fitted frame */
   zoom: number;
   px: number;
@@ -77,6 +81,7 @@ export function normalizePoseView(raw: unknown): PoseViewState {
   }
   return {
     angles, az: f(r.az, -180, 180, d.az), el: f(r.el, 0, 90, d.el), weights: typeof r.weights === 'boolean' ? r.weights : d.weights,
+    ...(r.plain === true ? { plain: true } : {}), ...(r.inside === true ? { inside: true } : {}),
     zoom: f(r.zoom, ZOOM_MIN, ZOOM_MAX, d.zoom), px: f(r.px, -1e5, 1e5, d.px), py: f(r.py, -1e5, 1e5, d.py),
   };
 }

@@ -718,9 +718,9 @@ export const HELP: Record<string, HelpEntry> = {
     typical: 'Ready.',
   },
   view3d: {
-    title: 'Moving the 3D arm',
-    what: 'Drag a joint to turn it. Drag the background to look around, and scroll or pinch to zoom. Click a joint to open its details.',
-    why: 'Hold Shift to snap a joint to 15° steps, or to slide the picture instead of turning it. The pose list and the camera buttons only change what you see: the gearbox checks always use the worst case.',
+    title: 'The 3D arm',
+    what: 'Drag a joint to turn it (hold Shift for steps of 15°). Drag the background to look around, and scroll or pinch to zoom. Click a joint to open its details. The menu next to this has more, such as a look inside the gearboxes.',
+    why: 'The model follows your numbers: lengths, gearboxes, motors and payload. Brackets, covers and the gripper are typical shapes, to give an idea of the arm. The pose and the camera only change what you see: the gearbox checks always use the worst case.',
   },
   discTheta: {
     what: 'Input (motor) shaft angle for the disc drawing and the charts. It only changes the view, not the checks, which cover a full turn.',

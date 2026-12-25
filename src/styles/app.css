@@ -658,6 +658,11 @@ button:disabled, input:disabled { cursor: not-allowed; }
 .pz-weight line, .pz-weight path:not([transform]) { stroke: var(--ink-2); stroke-width: 1.3; fill: none; }
 .pz-weight path[transform] { fill: var(--ink-2); }
 .pz-weight circle { fill: none; stroke: var(--ink-2); stroke-width: 1.2; }
+/* over the 3D model, arrows are darker and have a light outline: they cross parts of any colour */
+.pz-weight.is-over line { stroke: var(--ink); stroke-width: 1.8; }
+.pz-weight.is-over path[transform] { fill: var(--ink); }
+.pz-weight.is-over path[transform], .pz-arc.is-over .dr-motion-head { stroke: var(--surface); stroke-width: 1; paint-order: stroke; }
+.pz-weight.is-over .pz-halo, .pz-halo { fill: none; stroke: var(--surface); stroke-width: 4.5; stroke-linecap: round; opacity: 0.85; }
 .pz-label { font-family: var(--font-sans); font-size: 12px; font-weight: 600; fill: var(--ink); }
 .pz-label.is-sel { fill: var(--accent-ink); }
 .pz-label.is-tip { fill: var(--ink-2); font-weight: 500; }
@@ -665,8 +670,9 @@ button:disabled, input:disabled { cursor: not-allowed; }
 .pz-flag circle { stroke: var(--surface); stroke-width: 1.5; }
 .pz-flag-marginal circle { fill: var(--warn-ink); } .pz-flag-fail circle { fill: var(--bad-ink); }
 .pz-flag text { fill: var(--surface); font-family: var(--font-sans); font-weight: 700; }
-.pz-caption { font-family: var(--font-mono); font-size: 10.5px; fill: var(--ink-2); }
+.pz-caption { font-family: var(--font-mono); font-size: 10.5px; fill: var(--ink-2); paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-linejoin: round; }
 .pz-arc .dr-motion { stroke-width: 1.6; }
+.pz-arc.is-over .dr-motion { stroke-width: 2; }
 .pz-legend .legend-row { flex-wrap: wrap; gap: 6px 14px; }
 .pz-key { display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 11.5px; color: var(--ink); }
 .pz-key-ok { background: var(--ok); } .pz-key-marginal { background: var(--warn); } .pz-key-fail { background: var(--bad); }
